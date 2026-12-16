@@ -218,9 +218,21 @@ impl Parser<'_> {
                 if !self.accept(Token::Key("in")) {
                     return Err(self.unexpected("expected `in`").hint("for example `for i in 0..10 { }`"));
                 }
+                let reverse = self.accept(Token::Key("reverse"));
                 let first = self.expr()?;
                 let kind = if self.accept(Token::Symbol("..")) {
-                    StmtKind::ForRange { name, from: first, to: self.expr()?, body: self.block()? }
+                    let to = self.expr()?;
+                    // `step` isn't reserved: only this place gives the word a meaning.
+                    let has_step = *self.peek() == Token::Name && &self.source[self.span()] == "step";
+                    let step = if has_step {
+                        self.advance();
+                        Some(self.expr()?)
+                    } else {
+                        None
+                    };
+                    StmtKind::ForRange { name, from: first, to, step, reverse, body: self.block()? }
+                } else if reverse {
+                    return Err(self.unexpected("expected `..`").hint("`reverse` needs a range, for example `reverse 0..10`"));
                 } else {
                     StmtKind::ForEach { name, list: first, body: self.block()? }
                 };

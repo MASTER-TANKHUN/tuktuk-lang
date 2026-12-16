@@ -28,7 +28,7 @@ pub enum TStmt {
     Expr(TExpr),
     If(TExpr, Vec<TStmt>, Vec<TStmt>),
     While(TExpr, Vec<TStmt>),
-    ForRange { local: usize, from: TExpr, to: TExpr, body: Vec<TStmt> },
+    ForRange { local: usize, from: TExpr, to: TExpr, step: Option<TExpr>, reverse: bool, body: Vec<TStmt> },
     ForEach { local: usize, list: TExpr, body: Vec<TStmt> },
     Return(Option<TExpr>),
     Break,
@@ -321,12 +321,13 @@ impl Checker<'_> {
                 TStmt::If(self.condition(condition)?, self.block(then), self.block(otherwise))
             }
             StmtKind::While { condition, body } => TStmt::While(self.condition(condition)?, self.loop_body(body)),
-            StmtKind::ForRange { name, from, to, body } => {
+            StmtKind::ForRange { name, from, to, step, reverse, body } => {
                 let from = self.value_of(from, &Type::Int)?;
                 let to = self.value_of(to, &Type::Int)?;
+                let step = step.as_ref().map(|step| self.value_of(step, &Type::Int)).transpose()?;
                 self.scoped(|c| {
                     let local = c.define(name, Type::Int, Origin::ParamOrLoop, &stmt.span)?;
-                    Ok(TStmt::ForRange { local, from, to, body: c.loop_body(body) })
+                    Ok(TStmt::ForRange { local, from, to, step, reverse: *reverse, body: c.loop_body(body) })
                 })?
             }
             StmtKind::ForEach { name, list, body } => {

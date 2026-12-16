@@ -110,6 +110,27 @@ b
 1
 ```
 
+`step` skips numbers, and `reverse` visits the same numbers from the last one to the first. The
+step is always 1 or more.
+
+```tuktuk
+for i in 0..6 step 2 { print(i) }
+for i in reverse 0..3 { print(i) }
+for i in reverse 0..6 step 2 { print(i) }
+```
+
+```output
+0
+2
+4
+2
+1
+0
+4
+2
+0
+```
+
 ## Functions
 
 Parameters need types. Write `-> type` when the function returns a value, and nothing when it
@@ -205,7 +226,8 @@ print(str(5) + "!")
 | `'text'`, `f"{x}"`, `` `${x}` `` | `"{x}"` |
 | `x++` | `x += 1` |
 | `elif` | `else if` |
-| `range(10)` | `0..10` |
+| `range(10)`, `range(0, 10, 2)` | `0..10`, `0..10 step 2` |
+| `range(9, -1, -1)` | `reverse 0..10` |
 | `xs.append(v)`, `xs.length` | `push(xs, v)`, `len(xs)` |
 | `string`, `str`, `boolean`, `List<int>` | `text`, `text`, `bool`, `[int]` |
 | `null`, `None` | Doesn't exist |

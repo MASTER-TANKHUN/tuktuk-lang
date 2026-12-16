@@ -45,16 +45,18 @@ pub enum Failure {
     ListSize,
     Recursion,
     FloatToInt,
+    Step,
 }
 
 impl Failure {
-    const ALL: [Failure; 6] = [
+    const ALL: [Failure; 7] = [
         Failure::DivideByZero,
         Failure::TooBig,
         Failure::Index,
         Failure::ListSize,
         Failure::Recursion,
         Failure::FloatToInt,
+        Failure::Step,
     ];
 }
 
@@ -74,6 +76,7 @@ pub extern "C" fn fail(failure: i64, line: i64, a: i64, b: i64) {
             value if value.is_nan() => "this float isn't a number (NaN), so it has no int".to_string(),
             value => format!("the float {value:?} is too big for an int"),
         }),
+        Failure::Step => ("bad-step", format!("a loop can't go in steps of {a}")),
     };
     let help = match Failure::ALL[failure as usize] {
         Failure::Index if b == 0 => "the list is empty, so check `len(...)` before reading an item".to_string(),

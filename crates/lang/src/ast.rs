@@ -118,7 +118,8 @@ pub enum StmtKind {
     Expr(Expr),
     If { condition: Expr, then: Vec<Stmt>, otherwise: Vec<Stmt> },
     While { condition: Expr, body: Vec<Stmt> },
-    ForRange { name: String, from: Expr, to: Expr, body: Vec<Stmt> },
+    /// `reverse` visits the same numbers, last one first.
+    ForRange { name: String, from: Expr, to: Expr, step: Option<Expr>, reverse: bool, body: Vec<Stmt> },
     ForEach { name: String, list: Expr, body: Vec<Stmt> },
     Return(Option<Expr>),
     Break,

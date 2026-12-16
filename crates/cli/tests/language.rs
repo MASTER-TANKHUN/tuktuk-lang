@@ -135,6 +135,47 @@ fn loops_break_and_continue() {
 }
 
 #[test]
+fn ranges_go_backwards_and_in_steps() {
+    prints("for i in reverse 0..3 { print(i) }\nfor i in 0..5 step 2 { print(i) }\nfor i in reverse 0..6 step 2 { print(i) }", "2\n1\n0\n0\n2\n4\n4\n2\n0");
+    // `step` is still an ordinary name, and `continue` still moves on.
+    prints("let step = 2\nlet n = 7\nfor i in reverse 1..n step step {\n  if i == 3 { continue }\n  print(i)\n}", "5\n1");
+    // Each part runs once, from left to right.
+    prints("fn say(n: int) -> int { print(n); return n }\nfor i in reverse say(0)..say(4) step say(3) { print(\"i {i}\") }", "0\n4\n3\ni 3\ni 0");
+    fails("let s = 0\nfor i in 5..0 step s { print(i) }", &["bad-step", "steps of 0", "app.tuk:2"]);
+    fails("for i in 0..3 step 1.5 { print(i) }", &["type-mismatch"]);
+    fails("for x in reverse [1, 2] { print(x) }", &["syntax", "`reverse` needs a range"]);
+}
+
+#[test]
+fn every_range_matches_rust_up_to_the_ends_of_int() {
+    let (low, high) = (i64::MIN, i64::MAX);
+    let mut ranges: Vec<(i64, i64)> = (-2..7).flat_map(|to| [(-2, to), (0, to)]).collect();
+    ranges.extend([(low, low), (low, low + 1), (low, low + 5), (high - 5, high), (high - 1, high), (high, low), (low, high)]);
+    let (mut source, mut expected) = (String::new(), String::new());
+    for (from, to) in ranges {
+        for step in [1, 2, 3, 5, high / 2, high - 1, high] {
+            // The whole of int in small steps would never finish.
+            if i128::from(to) - i128::from(from) > i128::from(step) * 10 {
+                continue;
+            }
+            let numbers: Vec<i128> = (i128::from(from)..i128::from(to)).step_by(step as usize).collect();
+            let name = |n: i64| if n == low { "(-9223372036854775807 - 1)".to_string() } else { n.to_string() };
+            // Once as literals, and once as values the compiler can't see.
+            for (a, b, s) in [(name(from), name(to), name(step)), ("v[0]".into(), "v[1]".into(), "v[2]".into())] {
+                source += &format!("v[0] = {}; v[1] = {}; v[2] = {step}\n", name(from), name(to));
+                source += &format!("for i in {a}..{b} step {s} {{ print(i) }}\nfor i in reverse {a}..{b} step {s} {{ print(i) }}\n");
+                numbers.iter().chain(numbers.iter().rev()).for_each(|n| expected += &format!("{n}\n"));
+                if step == 1 {
+                    source += &format!("for i in reverse {a}..{b} {{ print(i) }}\n");
+                    numbers.iter().rev().for_each(|n| expected += &format!("{n}\n"));
+                }
+            }
+        }
+    }
+    prints(&format!("let v = [0, 0, 0]\n{source}"), expected.trim_end());
+}
+
+#[test]
 fn recursion_and_calls_before_definition() {
     prints("print(fib(20))\nprint(even(10))\nfn fib(n: int) -> int {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\nfn even(n: int) -> bool { if n == 0 { return true }; return odd(n - 1) }\nfn odd(n: int) -> bool { if n == 0 { return false }; return even(n - 1) }", "6765\ntrue");
 }

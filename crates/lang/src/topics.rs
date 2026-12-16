@@ -272,6 +272,13 @@ pub const TOPICS: &[Topic] = &[
         right: "let n = 3\nprint([0; n])",
     },
     Topic {
+        name: "bad-step",
+        tip: "use a step of 1 or more, and `reverse` to go down: `for i in reverse 0..10 step 2`",
+        why: "`step` says how far the loop moves each time, so 0 would never end. `reverse` sets the direction: it visits the same numbers, starting with the last one.",
+        wrong: "for i in 10..0 step -2 { print(i) }",
+        right: "for i in reverse 0..10 step 2 { print(i) }",
+    },
+    Topic {
         name: "endless-recursion",
         tip: "add an `if` that returns without calling the function again",
         why: "A function that calls itself needs a case where it stops. Very deep but finite recursion also ends here; a loop has no such limit.",

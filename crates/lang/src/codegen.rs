@@ -437,9 +437,9 @@ impl Generator<'_> {
                 self.b.switch_to_block(after);
             }
             TStmt::While(condition, body) => {
-                self.loop_with(|g, yes, no| g.br_cond(condition, yes, no), |_| {}, |_| {}, body);
+                self.loop_with(|g, yes, no| g.br_cond(condition, yes, no), |_| {}, |_, _| {}, body);
             }
-            TStmt::ForRange { local, from, to, body } => {
+            TStmt::ForRange { local, from, to, step: None, reverse: false, body } => {
                 let from = self.expr(from);
                 let to = self.expr(to);
                 let done = self.row_loop(*local, from, to, body);
@@ -453,13 +453,68 @@ impl Generator<'_> {
                     },
                     |_| {},
                     // This can't overflow: the variable was below `to` a moment ago.
-                    |g| g.add_one(var),
+                    |g, _| g.add_one(var),
                     body,
                 );
                 if let Some(done) = done {
                     self.b.ins().jump(done, &[]);
                     self.b.switch_to_block(done);
                 }
+            }
+            TStmt::ForRange { local, from, to, step, reverse, body } => {
+                let from = self.expr(from);
+                let to = self.expr(to);
+                let by = match step {
+                    Some(step) => {
+                        let by = self.expr(step);
+                        let bad = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, by, 1);
+                        self.fail_if(bad, Failure::Step, step.line, Some((by, by)));
+                        by
+                    }
+                    None => self.int(1),
+                };
+                let var = self.vars[*local];
+                let done = self.b.create_block();
+                if *reverse {
+                    let some = self.b.create_block();
+                    let any = self.b.ins().icmp(IntCC::SignedLessThan, from, to);
+                    self.b.ins().brif(any, some, &[], done, &[]);
+                    self.b.switch_to_block(some);
+                    // Start at the highest number a step lands on. Read as unsigned, the
+                    // distance fits even from the lowest int to the highest.
+                    let top = self.b.ins().iadd_imm_s(to, -1);
+                    let distance = self.b.ins().isub(top, from);
+                    let extra = self.b.ins().urem(distance, by);
+                    let first = self.b.ins().isub(top, extra);
+                    self.b.def_var(var, first);
+                } else {
+                    self.b.def_var(var, from);
+                }
+                self.loop_with(
+                    |g, yes, no| {
+                        let i = g.b.use_var(var);
+                        let cond = if *reverse {
+                            g.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, i, from)
+                        } else {
+                            g.b.ins().icmp(IntCC::SignedLessThan, i, to)
+                        };
+                        g.b.ins().brif(cond, yes, &[], no, &[]);
+                    },
+                    |_| {},
+                    // A step past the ends of int is past the end of the range too.
+                    |g, after| {
+                        let i = g.b.use_var(var);
+                        let (next, overflow) =
+                            if *reverse { g.b.ins().ssub_overflow(i, by) } else { g.b.ins().sadd_overflow(i, by) };
+                        let fits = g.b.create_block();
+                        g.b.ins().brif(overflow, after, &[], fits, &[]);
+                        g.b.switch_to_block(fits);
+                        g.b.def_var(var, next);
+                    },
+                    body,
+                );
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             TStmt::ForEach { local, list, body } => {
                 let ty = &self.item_type(list);
@@ -483,7 +538,7 @@ impl Generator<'_> {
                         let value = g.load_item(address, ty);
                         g.b.def_var(item, value);
                     },
-                    |g| g.add_one(index),
+                    |g, _| g.add_one(index),
                     body,
                 );
             }
@@ -509,12 +564,12 @@ impl Generator<'_> {
 
     /// Every loop: `condition`, then `before`, the body, `step`, and around again. The
     /// condition is written twice, before the loop and at its end, which saves one jump each
-    /// time around.
+    /// time around. `step` may also leave, by going to the block it is given.
     fn loop_with(
         &mut self,
         condition: impl Fn(&mut Self, Block, Block),
         before: impl Fn(&mut Self),
-        step: impl Fn(&mut Self),
+        step: impl Fn(&mut Self, Block),
         body: &[TStmt],
     ) {
         let [start, next, after] = [(); 3].map(|()| self.b.create_block());
@@ -528,7 +583,7 @@ impl Generator<'_> {
         self.b.ins().jump(next, &[]);
 
         self.b.switch_to_block(next);
-        step(self);
+        step(self, after);
         condition(self, start, after);
         self.b.switch_to_block(after);
     }

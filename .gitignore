@@ -1,0 +1,11 @@
+/target
+/bench/out
+*.exe
+*.pdb
+*.tmp
+__pycache__/
+fuzz-failures/
+
+# README.md is the only Markdown file here. Notes live outside the repository.
+*.md
+!/README.md

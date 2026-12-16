@@ -1,0 +1,9 @@
+[package]
+name = "tuktuk"
+description = "The tuktuk command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tuktuk-lang = { path = "../lang" }

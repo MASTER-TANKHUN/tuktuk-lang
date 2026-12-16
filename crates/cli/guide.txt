@@ -1,0 +1,221 @@
+# Tuktuk in one page
+
+Everything the language has today. Nothing else exists yet: no structs, maps, modules, files,
+network, exceptions or classes. Every example here is run by the tests.
+
+## Rules to remember
+
+- One statement on each line. Use `;` to put two on one line.
+- Comments start with `#`.
+- `let` can't change, `var` can.
+- Types never convert by themselves. Use `int(...)`, `float(...)` and `str(...)`. Only a whole number
+  written by itself fits a float: `let x: float = 3` works, `let x: float = 1 / 2` is an error, and
+  `1.0 / 2` is 0.5.
+- Conditions must be `bool`. There is no "truthy" value: write `if n != 0`, not `if n`.
+- Functions can't see variables outside them. Pass what they need.
+- Lists start at index 0. Ranges don't include their end.
+- Lists are shared, not copied: a function that changes a list changes the caller's list.
+- `for x in list` visits the items the list had when the loop started, also if the loop adds more.
+
+## Values and variables
+
+```tuktuk
+let name = "Tuktuk"
+let price: float = 12.5
+var count = 3
+count += 1
+print(name)
+print(price * 2)
+print(count / 3)
+print(count % 3)
+print(count > 3 and not (name == "x"))
+```
+
+```output
+Tuktuk
+25.0
+1
+1
+true
+```
+
+| Type | Examples | Notes |
+|---|---|---|
+| `int` | `5` `-2` `1_000_000` | 64 bits. `/` drops the remainder, `%` gives it. Overflow stops the program |
+| `float` | `1.5` `2.0e10` | A whole number in the code fits a float: `2 * 1.5` |
+| `bool` | `true` `false` | `and` `or` `not` |
+| `text` | `"hi"` | Double quotes only. `==` and `!=` compare it, `<` doesn't |
+| `[int]` | `[1, 2]` | A list with items of one type. Any type works, also `[[int]]` |
+
+## Text
+
+`{ }` inserts any value. Escapes: `\n` `\t` `\"` `\\` `\{` `\}`.
+
+```tuktuk
+let user = "Mali"
+let items = [1, 2]
+print("{user} has {len(items)} items: {items}")
+print("a" + "b")
+print("\{plain braces\}")
+```
+
+```output
+Mali has 2 items: [1, 2]
+ab
+{plain braces}
+```
+
+## Conditions
+
+```tuktuk
+let score = 72
+if score >= 80 {
+  print("great")
+} else if score >= 50 {
+  print("pass")
+} else {
+  print("try again")
+}
+```
+
+```output
+pass
+```
+
+## Loops
+
+```tuktuk
+for i in 0..3 {
+  print(i)
+}
+
+for word in ["a", "b"] { print(word) }
+
+var n = 10
+while true {
+  n -= 3
+  if n == 7 { continue }
+  if n < 0 { break }
+  print(n)
+}
+```
+
+```output
+0
+1
+2
+a
+b
+4
+1
+```
+
+## Functions
+
+Parameters need types. Write `-> type` when the function returns a value, and nothing when it
+doesn't. A function can be used above its definition.
+
+```tuktuk
+hello("world")
+print(power(2, 10))
+
+fn hello(name: text) {
+  print("hello {name}")
+}
+
+fn power(base: int, times: int) -> int {
+  if times == 0 { return 1 }
+  return base * power(base, times - 1)
+}
+```
+
+```output
+hello world
+1024
+```
+
+## Lists
+
+```tuktuk
+let xs = [3, 1]
+push(xs, 2)
+xs[0] = 30
+xs[1] += 5
+print(xs)
+print(xs[len(xs) - 1])
+
+let zeros = [0; 4]
+print(zeros)
+
+let names: [text] = []
+push(names, "Mali")
+print(names)
+```
+
+```output
+[30, 6, 2]
+2
+[0, 0, 0, 0]
+["Mali"]
+```
+
+A list of lists is built with `push`, because `[value; count]` repeats the same value:
+
+```tuktuk
+let grid: [[int]] = []
+for row in 0..2 { push(grid, [0; 3]) }
+grid[1][2] = 5
+print(grid)
+```
+
+```output
+[[0, 0, 0], [0, 0, 5]]
+```
+
+## Built-in functions
+
+| Function | Gives |
+|---|---|
+| `print(value)` | Shows any value on its own line |
+| `str(value)` | Any value as text |
+| `len(x)` | Number of items in a list, or characters in a text |
+| `push(list, value)` | Adds to the end of a list |
+| `int(float)` | The whole part: `int(3.9)` is 3 |
+| `float(int)` | The same number as a float |
+| `sqrt(float)` | Square root |
+| `clock()` | Seconds since its first call, as a float |
+
+```tuktuk
+print(int(3.9) + len("abc"))
+print(sqrt(float(16)))
+print(str(5) + "!")
+```
+
+```output
+6
+4.0
+5!
+```
+
+## Coming from another language
+
+| You may expect | In Tuktuk |
+|---|---|
+| `&&` `\|\|` `!` | `and` `or` `not` |
+| `'text'`, `f"{x}"`, `` `${x}` `` | `"{x}"` |
+| `x++` | `x += 1` |
+| `elif` | `else if` |
+| `range(10)` | `0..10` |
+| `xs.append(v)`, `xs.length` | `push(xs, v)`, `len(xs)` |
+| `string`, `str`, `boolean`, `List<int>` | `text`, `text`, `bool`, `[int]` |
+| `null`, `None` | Doesn't exist |
+| Last expression is the result | Write `return` |
+
+## When something is wrong
+
+```
+tuktuk check app.tuk          all mistakes at once, without running
+tuktuk check --json app.tuk   the same for tools and AI, with the reason and a correct example
+tuktuk explain                every kind of error
+tuktuk explain type-mismatch  one error: why it happens, a wrong and a right example
+```

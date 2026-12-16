@@ -1,0 +1,827 @@
+//! Finds every name and type before anything runs, and turns the syntax tree into a typed
+//! tree that code generation can trust.
+
+use crate::ast::*;
+use crate::error::{Error, Lines};
+use std::collections::{HashMap, HashSet};
+
+pub struct TProgram {
+    pub functions: Vec<TFunction>,
+    /// Index of the function made from the statements outside any function.
+    pub main: usize,
+}
+
+pub struct TFunction {
+    /// Parameters come first.
+    pub locals: Vec<Type>,
+    pub params: usize,
+    pub returns: Type,
+    pub body: Vec<TStmt>,
+    /// Local IDs with a single loop-local definition and no escaping uses.
+    pub scratch: HashSet<usize>,
+    pub line: u32,
+}
+
+pub enum TStmt {
+    Set(usize, TExpr),
+    SetItem { list: TExpr, index: TExpr, op: Option<Op>, value: TExpr, line: u32 },
+    Expr(TExpr),
+    If(TExpr, Vec<TStmt>, Vec<TStmt>),
+    While(TExpr, Vec<TStmt>),
+    ForRange { local: usize, from: TExpr, to: TExpr, body: Vec<TStmt> },
+    ForEach { local: usize, list: TExpr, body: Vec<TStmt> },
+    Return(Option<TExpr>),
+    Break,
+    Continue,
+}
+
+pub struct TExpr {
+    pub ty: Type,
+    pub kind: TKind,
+    pub line: u32,
+}
+
+pub enum TKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    Local(usize),
+    Negate(Box<TExpr>),
+    Not(Box<TExpr>),
+    Binary(Op, Box<TExpr>, Box<TExpr>),
+    Call(usize, Vec<TExpr>),
+    Builtin(Builtin, Vec<TExpr>),
+    Index(Box<TExpr>, Box<TExpr>),
+    List(Vec<TExpr>),
+    Repeat(Box<TExpr>, Box<TExpr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Builtin {
+    Print,
+    Str,
+    Len,
+    Push,
+    Int,
+    Float,
+    Sqrt,
+    Clock,
+}
+
+/// Name, meaning, and how to call it.
+pub const BUILTINS: [(&str, Builtin, &str); 8] = [
+    ("print", Builtin::Print, "print(value)"),
+    ("str", Builtin::Str, "str(value) -> text"),
+    ("len", Builtin::Len, "len(list or text) -> int"),
+    ("push", Builtin::Push, "push(list, value)"),
+    ("int", Builtin::Int, "int(float) -> int"),
+    ("float", Builtin::Float, "float(int) -> float"),
+    ("sqrt", Builtin::Sqrt, "sqrt(float) -> float"),
+    ("clock", Builtin::Clock, "clock() -> float"),
+];
+
+/// Far more than anyone writes. Cranelift stops at 65,535 values that live through a loop, and a
+/// `for` loop adds a hidden one.
+const MAX_LOCALS: usize = 10_000;
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// Reports every mistake it can, in the order of the source.
+pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, Vec<Error>> {
+    let mut errors = Vec::new();
+    let mut signatures = HashMap::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        let name = function.name.as_str();
+        if BUILTINS.iter().any(|(builtin, ..)| *builtin == name) {
+            let error = Error::new("already-defined", &function.span, format!("`{name}` is already a built-in function"));
+            errors.push(error.hint("pick another name for this function"));
+        }
+        if signatures.insert(name, (index, function)).is_some() {
+            let error = Error::new("already-defined", &function.span, format!("the function `{name}` is already defined"));
+            errors.push(error.hint("pick another name for one of them"));
+        }
+    }
+
+    let top_level = program.main.iter().filter_map(|s| match &s.kind {
+        StmtKind::Define { name, .. } => Some(name.as_str()),
+        _ => None,
+    });
+    let top_level: Vec<&str> = top_level.collect();
+
+    let lines = Lines::of(source);
+    let new = |returns: Option<Type>| Checker {
+        lines: &lines,
+        signatures: &signatures,
+        top_level: &top_level,
+        returns,
+        locals: Vec::new(),
+        scopes: vec![HashMap::new()],
+        loops: 0,
+        scratch: HashSet::new(),
+        calls_user: false,
+        errors: Vec::new(),
+    };
+    let mut functions = Vec::new();
+    for function in &program.functions {
+        let (function, mut found) = new(Some(function.returns.clone())).function(function);
+        functions.push(function);
+        errors.append(&mut found);
+    }
+    let mut main = new(None);
+    let body = main.statements(&program.main);
+    errors.append(&mut main.errors);
+    if !errors.is_empty() {
+        for error in &mut errors {
+            error.line = Some(lines.line(error.span.start));
+        }
+        errors.sort_by_key(|e| e.span.start);
+        return Err(errors);
+    }
+    functions.push(TFunction { locals: main.locals, params: 0, returns: Type::Nothing, body, scratch: main.scratch, line: 1 });
+    Ok(TProgram { main: functions.len() - 1, functions })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Let,
+    Var,
+    ParamOrLoop,
+}
+
+struct Checker<'a> {
+    lines: &'a Lines,
+    signatures: &'a HashMap<&'a str, (usize, &'a Function)>,
+    top_level: &'a [&'a str],
+    /// `None` outside any function.
+    returns: Option<Type>,
+    locals: Vec<Type>,
+    /// `None` for a name whose definition has a mistake. Using it isn't a second mistake.
+    scopes: Vec<HashMap<String, Option<(usize, Origin)>>>,
+    loops: u32,
+    scratch: HashSet<usize>,
+    calls_user: bool,
+    errors: Vec<Error>,
+}
+
+impl Checker<'_> {
+    fn function(mut self, function: &Function) -> (TFunction, Vec<Error>) {
+        for param in &function.params {
+            if let Err(error) = self.define(&param.name, param.ty.clone(), Origin::ParamOrLoop, &param.span) {
+                self.errors.push(error);
+            }
+        }
+        // The body shares the parameters' scope, so `let` can't silently hide a parameter.
+        let body = self.statements(&function.body);
+        if self.errors.is_empty() && function.returns != Type::Nothing && !always_returns(&body) {
+            let message = format!("`{}` can end without returning a value", function.name);
+            let hint = format!("every path needs a `return` with a value of type {}", function.returns);
+            self.errors.push(Error::new("missing-return", &function.span, message).hint(hint));
+        }
+        let checked = TFunction {
+            locals: self.locals,
+            params: function.params.len(),
+            returns: function.returns.clone(),
+            // A shared site cannot have two active invocations. Only leaf
+            // functions and the non-callable top level satisfy this proof.
+            scratch: if self.calls_user { HashSet::new() } else { self.scratch },
+            body,
+            line: self.lines.line(function.span.start),
+        };
+        (checked, self.errors)
+    }
+
+    // ---- names
+
+    fn new_local(&mut self, ty: Type) -> usize {
+        self.locals.push(ty);
+        self.locals.len() - 1
+    }
+
+    fn define(&mut self, name: &str, ty: Type, origin: Origin, span: &Span) -> Result<usize> {
+        let index = self.new_local(ty);
+        if index == MAX_LOCALS {
+            let message = format!("more than {MAX_LOCALS} variables in one function");
+            return Err(Error::new("too-complex", span, message).hint("keep many values in a list, or use more functions"));
+        }
+        let scope = self.scopes.last_mut().expect("there is always a scope");
+        if scope.contains_key(name) {
+            // Nobody knows which of the two was meant, so later uses aren't judged.
+            scope.insert(name.to_string(), None);
+            return Err(Error::new("already-defined", span, format!("`{name}` is already defined here"))
+                .hint(format!("pick another name, or change it with `{name} = ...`")));
+        }
+        scope.insert(name.to_string(), Some((index, origin)));
+        Ok(index)
+    }
+
+    fn find(&self, name: &str, span: &Span) -> Result<(usize, Origin)> {
+        if let Some(found) = self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
+            return found.ok_or_else(Error::echo);
+        }
+        let error = Error::new("unknown-name", span, format!("`{name}` isn't defined"));
+        if self.returns.is_some() && self.top_level.contains(&name) {
+            let error = Error::new("outside-variable", span, format!("functions can't see `{name}`, it is outside them"));
+            return Err(error.hint(format!("pass `{name}` as a parameter")));
+        }
+        let known = self.scopes.iter().flat_map(|scope| scope.keys().map(String::as_str));
+        Err(suggest(error, name, known))
+    }
+
+    fn scoped<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.scopes.push(HashMap::new());
+        let result = work(self);
+        self.scopes.pop();
+        result
+    }
+
+    // ---- statements
+
+    /// Checks every statement, so that one run finds all the mistakes.
+    fn statements(&mut self, statements: &[Stmt]) -> Vec<TStmt> {
+        let mut checked = Vec::new();
+        for stmt in statements {
+            match self.statement(stmt) {
+                Ok(stmt) => {
+                    // No intervening effects: an adjacent update of the same
+                    // constant local may replace the previous assignment.
+                    if let Some(TStmt::Set(id, last)) = checked.last_mut()
+                        && let TKind::Int(n) = last.kind
+                        && let TStmt::Set(next, rhs) = &stmt
+                        && id == next
+                        && let Some(folded) = const_update(rhs, *id, n)
+                    {
+                        last.kind = TKind::Int(folded);
+                        last.line = rhs.line;
+                        continue;
+                    }
+                    checked.push(stmt);
+                }
+                Err(error) => {
+                    if let StmtKind::Define { name, .. } = &stmt.kind {
+                        self.scopes.last_mut().expect("there is always a scope").insert(name.clone(), None);
+                    }
+                    if !error.is_echo() {
+                        self.errors.push(error);
+                    }
+                }
+            }
+        }
+        checked
+    }
+
+    fn block(&mut self, statements: &[Stmt]) -> Vec<TStmt> {
+        self.scopes.push(HashMap::new());
+        let checked = self.statements(statements);
+        self.scopes.pop();
+        checked
+    }
+
+    fn loop_body(&mut self, statements: &[Stmt]) -> Vec<TStmt> {
+        self.loops += 1;
+        let body = self.block(statements);
+        self.loops -= 1;
+        body
+    }
+
+    fn condition(&mut self, expr: &Expr) -> Result<TExpr> {
+        self.value_of(expr, &Type::Bool)
+    }
+
+    fn statement(&mut self, stmt: &Stmt) -> Result<TStmt> {
+        Ok(match &stmt.kind {
+            StmtKind::Define { name, can_change, ty, value } => {
+                let value = match ty {
+                    Some(ty) => self.value_of(value, ty)?,
+                    None => self.value(value, None)?,
+                };
+                let origin = if *can_change { Origin::Var } else { Origin::Let };
+                let id = self.define(name, value.ty.clone(), origin, &stmt.span)?;
+                if self.loops > 0 && origin == Origin::Let
+                    && let TKind::Repeat(item, _) = &value.kind
+                    && matches!(item.ty, Type::Int | Type::Float | Type::Bool)
+                {
+                    self.scratch.insert(id);
+                }
+                TStmt::Set(id, value)
+            }
+            StmtKind::Assign { target, op, value } => self.assign(target, *op, value)?,
+            StmtKind::Expr(expr) => {
+                let checked = self.expr(expr, None)?;
+                if !matches!(expr.kind, ExprKind::Call(..)) {
+                    let error = Error::new("unused-value", &stmt.span, "this value isn't used");
+                    return Err(match expr.kind {
+                        ExprKind::Binary(Op::Equal, ..) => error.hint("use a single `=` to change a variable"),
+                        _ => error.hint("store it with `let`, or show it with `print(...)`"),
+                    });
+                }
+                TStmt::Expr(checked)
+            }
+            StmtKind::If { condition, then, otherwise } => {
+                TStmt::If(self.condition(condition)?, self.block(then), self.block(otherwise))
+            }
+            StmtKind::While { condition, body } => TStmt::While(self.condition(condition)?, self.loop_body(body)),
+            StmtKind::ForRange { name, from, to, body } => {
+                let from = self.value_of(from, &Type::Int)?;
+                let to = self.value_of(to, &Type::Int)?;
+                self.scoped(|c| {
+                    let local = c.define(name, Type::Int, Origin::ParamOrLoop, &stmt.span)?;
+                    Ok(TStmt::ForRange { local, from, to, body: c.loop_body(body) })
+                })?
+            }
+            StmtKind::ForEach { name, list, body } => {
+                let checked = self.transient_value(list, None)?;
+                let Type::List(item) = checked.ty.clone() else {
+                    return Err(Error::new("not-a-list", &list.span, format!("`for` can't go through {}", checked.ty))
+                        .hint("use a list, or a range such as `0..10`"));
+                };
+                self.scoped(|c| {
+                    let local = c.define(name, *item, Origin::ParamOrLoop, &stmt.span)?;
+                    Ok(TStmt::ForEach { local, list: checked, body: c.loop_body(body) })
+                })?
+            }
+            StmtKind::Return(value) => {
+                let Some(returns) = self.returns.clone() else {
+                    return Err(Error::new("return-outside", &stmt.span, "`return` only works inside a function"));
+                };
+                match value {
+                    Some(value) if returns == Type::Nothing => {
+                        return Err(Error::new("unexpected-return", &value.span, "this function doesn't return a value")
+                            .hint("add the type after the parameters, for example `-> int`"));
+                    }
+                    Some(value) => TStmt::Return(Some(self.value_of(value, &returns)?)),
+                    None if returns == Type::Nothing => TStmt::Return(None),
+                    None => {
+                        let message = format!("this function must return a value of type {returns}");
+                        return Err(Error::new("empty-return", &stmt.span, message));
+                    }
+                }
+            }
+            StmtKind::Break | StmtKind::Continue if self.loops == 0 => {
+                return Err(Error::new("outside-loop", &stmt.span, "this only works inside a loop"));
+            }
+            StmtKind::Break => TStmt::Break,
+            StmtKind::Continue => TStmt::Continue,
+        })
+    }
+
+    fn assign(&mut self, target: &Expr, op: Option<Op>, value: &Expr) -> Result<TStmt> {
+        let line = self.line(target);
+        let whole = target.span.start..value.span.end;
+        match &target.kind {
+            ExprKind::Name(name) => {
+                let (local, origin) = self.find(name, &target.span)?;
+                if origin != Origin::Var {
+                    return Err(Error::new("cannot-change", &target.span, format!("`{name}` can't be changed")).hint(match origin {
+                        Origin::Let => format!("define it with `var {name}` instead of `let {name}`"),
+                        _ => format!("copy it first: `var other = {name}`"),
+                    }));
+                }
+                let ty = self.locals[local].clone();
+                let value = match op {
+                    None => self.value_of(value, &ty)?,
+                    Some(op) => {
+                        let current = TExpr { ty: ty.clone(), kind: TKind::Local(local), line };
+                        let right = self.value(value, Some(&ty))?;
+                        self.binary(op, current, right, &whole)?
+                    }
+                };
+                Ok(TStmt::Set(local, value))
+            }
+            ExprKind::Index(list, index) => {
+                let (list, index, item) = self.item(list, index)?;
+                let value = match op {
+                    None => self.value_of(value, &item)?,
+                    Some(op) => {
+                        // Only the types matter here: code generation loads the current item itself.
+                        let right = self.value(value, Some(&item))?;
+                        let current = TExpr { ty: item, kind: TKind::Local(usize::MAX), line };
+                        match self.binary(op, current, right, &whole)?.kind {
+                            TKind::Binary(_, _, right) => *right,
+                            _ => unreachable!("`binary` always builds a Binary"),
+                        }
+                    }
+                };
+                Ok(TStmt::SetItem { list, index, op, value, line })
+            }
+            _ => unreachable!("the parser only accepts names and items here"),
+        }
+    }
+
+    // ---- expressions
+
+    fn line(&self, expr: &Expr) -> u32 {
+        self.lines.line(expr.span.start)
+    }
+
+    /// An expression that must have exactly this type.
+    fn value_of(&mut self, expr: &Expr, want: &Type) -> Result<TExpr> {
+        let value = self.value(expr, Some(want))?;
+        if value.ty == *want {
+            return Ok(value);
+        }
+        let error = Error::new("type-mismatch", &expr.span, format!("expected {want}, but this is {}", value.ty));
+        Err(match (&expr.kind, want) {
+            // `float(1 / 2)` would be 0.0, so don't suggest converting the result.
+            (ExprKind::Binary(Op::Div, ..), Type::Float) if value.ty == Type::Int => {
+                error.hint("`/` between ints drops the remainder; make one side a float, for example `1.0 / 2`")
+            }
+            _ => convert_hint(error, &value.ty, want),
+        })
+    }
+
+    /// An expression that has a value. `want` is only a wish: it lets a lone `3` become a float
+    /// and gives `[]` a type. It never reaches the two sides of an operator, where it would turn
+    /// `1 / 2` into another calculation.
+    fn value(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
+        let value = self.transient_value(expr, want)?;
+        // Copying the handle, returning it, passing it to a function or
+        // push, or storing it in another list must keep the normal allocation.
+        if let TKind::Local(id) = value.kind && matches!(value.ty, Type::List(_)) {
+            self.scratch.remove(&id);
+        }
+        Ok(value)
+    }
+
+    /// Only for immediate indexing, len and for-each. These operations
+    /// neither retain the list nor resize it. Child expressions use value().
+    fn transient_value(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
+        let mut value = self.expr(expr, want)?;
+        if value.ty == Type::Nothing {
+            return Err(Error::new("no-value", &expr.span, "this function doesn't return a value"));
+        }
+        if want == Some(&Type::Float) {
+            literal_to_float(&mut value);
+        }
+        Ok(value)
+    }
+
+    fn expr(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
+        let line = self.line(expr);
+        let (ty, kind) = match &expr.kind {
+            ExprKind::Int(n) => (Type::Int, TKind::Int(*n)),
+            ExprKind::Float(n) => (Type::Float, TKind::Float(*n)),
+            ExprKind::Bool(b) => (Type::Bool, TKind::Bool(*b)),
+            ExprKind::Text(parts) => return self.text(parts, line),
+            ExprKind::Name(name) => {
+                let (local, _) = self.find(name, &expr.span)?;
+                (self.locals[local].clone(), TKind::Local(local))
+            }
+            ExprKind::Negate(inner) => {
+                let value = self.value(inner, want)?;
+                match value {
+                    TExpr { kind: TKind::Int(n), .. } => (Type::Int, TKind::Int(-n)),
+                    TExpr { kind: TKind::Float(n), .. } => (Type::Float, TKind::Float(-n)),
+                    TExpr { ty: Type::Int | Type::Float, .. } => (value.ty.clone(), TKind::Negate(Box::new(value))),
+                    _ => return Err(Error::new("wrong-operator", &expr.span, format!("`-` doesn't work on {}", value.ty))),
+                }
+            }
+            ExprKind::Not(inner) => (Type::Bool, TKind::Not(Box::new(self.condition(inner)?))),
+            ExprKind::Binary(op @ (Op::And | Op::Or), left, right) => {
+                let (left, right) = (self.condition(left)?, self.condition(right)?);
+                (Type::Bool, TKind::Binary(*op, Box::new(left), Box::new(right)))
+            }
+            ExprKind::Binary(op, left, right) => {
+                let left = self.value(left, None)?;
+                let right = self.value(right, None)?;
+                return self.binary(*op, left, right, &expr.span);
+            }
+            ExprKind::Call(name, args) => return self.call(name, args, &expr.span),
+            ExprKind::Index(list, index) => {
+                let (list, index, item) = self.item(list, index)?;
+                (item, TKind::Index(Box::new(list), Box::new(index)))
+            }
+            ExprKind::List(items) => return self.list(items, want, &expr.span),
+            ExprKind::Repeat(value, count) => {
+                let want = match want {
+                    Some(Type::List(item)) => Some(&**item),
+                    _ => None,
+                };
+                let item = self.value(value, want)?;
+                if matches!(item.ty, Type::List(_)) {
+                    return Err(Error::new("shared-list", &value.span, "every item would be the same list")
+                        .hint("start with an empty list and `push` a new list in a loop"));
+                }
+                let count = self.value_of(count, &Type::Int)?;
+                (Type::List(Box::new(item.ty.clone())), TKind::Repeat(Box::new(item), Box::new(count)))
+            }
+        };
+        Ok(TExpr { ty, kind, line })
+    }
+
+    fn item(&mut self, list: &Expr, index: &Expr) -> Result<(TExpr, TExpr, Type)> {
+        let checked = self.transient_value(list, None)?;
+        let Type::List(item) = checked.ty.clone() else {
+            return Err(Error::new("not-a-list", &list.span, format!("`[ ]` only works on lists, but this is {}", checked.ty)));
+        };
+        Ok((checked, self.value_of(index, &Type::Int)?, *item))
+    }
+
+    fn list(&mut self, items: &[Expr], want: Option<&Type>, span: &Span) -> Result<TExpr> {
+        let want_item = match want {
+            Some(Type::List(item)) => Some(&**item),
+            _ => None,
+        };
+        let mut values = items.iter().map(|i| self.value(i, want_item)).collect::<Result<Vec<_>>>()?;
+        // One float among whole-number literals makes it a list of floats.
+        if values.iter().any(|v| v.ty == Type::Float) {
+            values.iter_mut().for_each(literal_to_float);
+        }
+        let Some(item) = values.first().map(|v| v.ty.clone()).or(want_item.cloned()) else {
+            return Err(Error::new("empty-list", span, "an empty list needs a type").hint("for example `let items: [int] = []`"));
+        };
+        if let Some(i) = values.iter().position(|v| v.ty != item) {
+            let message = format!("this list holds {item}, but this is {}", values[i].ty);
+            return Err(convert_hint(Error::new("type-mismatch", &items[i].span, message), &values[i].ty, &item));
+        }
+        let line = self.lines.line(span.start);
+        Ok(TExpr { ty: Type::List(Box::new(item)), kind: TKind::List(values), line })
+    }
+
+    fn text(&mut self, parts: &[TextPart], line: u32) -> Result<TExpr> {
+        let mut values = Vec::new();
+        for part in parts {
+            values.push(match part {
+                TextPart::Plain(text) => TExpr { ty: Type::Text, kind: TKind::Text(text.clone()), line },
+                TextPart::Value(expr) => {
+                    let value = self.value(expr, None)?;
+                    match value.ty {
+                        Type::Text => value,
+                        _ => TExpr { ty: Type::Text, kind: TKind::Builtin(Builtin::Str, vec![value]), line },
+                    }
+                }
+            });
+        }
+        Ok(join(&mut values.into_iter(), parts.len(), line))
+    }
+
+    fn binary(&self, op: Op, mut left: TExpr, mut right: TExpr, span: &Span) -> Result<TExpr> {
+        let symbol = op.symbol();
+        if left.ty == Type::Float {
+            literal_to_float(&mut right);
+        } else if right.ty == Type::Float {
+            literal_to_float(&mut left);
+        }
+        if left.ty != right.ty {
+            let message = format!("`{symbol}` can't mix {} and {}", left.ty, right.ty);
+            let error = Error::new("mixed-types", span, message);
+            return Err(match (&left.ty, &right.ty) {
+                (Type::Int, Type::Float) | (Type::Float, Type::Int) => error.hint("convert the int with `float(...)`"),
+                (Type::Text, _) | (_, Type::Text) if op == Op::Add => {
+                    error.hint("put values inside text like this: \"total: {x}\"")
+                }
+                (Type::Text, Type::Int | Type::Float) | (Type::Int | Type::Float, Type::Text) => {
+                    error.hint("one side is text; if it is a number, write it without the quotes")
+                }
+                _ => error,
+            });
+        }
+        let allowed = match op {
+            Op::Add => matches!(left.ty, Type::Int | Type::Float | Type::Text),
+            Op::Rem => left.ty == Type::Int,
+            Op::Equal | Op::NotEqual => !matches!(left.ty, Type::List(_)),
+            _ => matches!(left.ty, Type::Int | Type::Float),
+        };
+        if !allowed {
+            return Err(Error::new("wrong-operator", span, format!("`{symbol}` doesn't work on {}", left.ty)));
+        }
+        let ty = if op.level() == 3 { Type::Bool } else { left.ty.clone() };
+        let line = self.lines.line(span.start);
+        Ok(TExpr { ty, kind: TKind::Binary(op, Box::new(left), Box::new(right)), line })
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr], span: &Span) -> Result<TExpr> {
+        let line = self.lines.line(span.start);
+        if let Some((_, builtin, usage)) = BUILTINS.iter().find(|(builtin, ..)| *builtin == name) {
+            return self.builtin(*builtin, name, usage, args, span);
+        }
+        let Some((index, function)) = self.signatures.get(name).copied() else {
+            let known = self.signatures.keys().copied().chain(BUILTINS.iter().map(|(name, ..)| *name));
+            return Err(suggest(Error::new("unknown-function", span, format!("there is no function `{name}`")), name, known));
+        };
+        self.calls_user = true;
+        count_args(name, function.params.len(), args, span).map_err(|error| {
+            let params: Vec<_> = function.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+            error.hint(format!("it is defined as `fn {name}({})`", params.join(", ")))
+        })?;
+        let args = args.iter().zip(&function.params).map(|(arg, param)| self.value_of(arg, &param.ty));
+        let args = args.collect::<Result<Vec<_>>>()?;
+        Ok(TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line })
+    }
+
+    fn builtin(&mut self, builtin: Builtin, name: &str, usage: &str, args: &[Expr], span: &Span) -> Result<TExpr> {
+        let line = self.lines.line(span.start);
+        let count = match builtin {
+            Builtin::Clock => 0,
+            Builtin::Push => 2,
+            _ => 1,
+        };
+        count_args(name, count, args, span).map_err(|e| e.hint(format!("use it like this: `{usage}`")))?;
+        let mut values = Vec::new();
+        let ty = match builtin {
+            Builtin::Clock => Type::Float,
+            Builtin::Print | Builtin::Str => {
+                values.push(self.value(&args[0], None)?);
+                if builtin == Builtin::Print { Type::Nothing } else { Type::Text }
+            }
+            Builtin::Len => {
+                let value = self.transient_value(&args[0], None)?;
+                if !matches!(value.ty, Type::Text | Type::List(_)) {
+                    let message = format!("`len` needs text or a list, but this is {}", value.ty);
+                    return Err(Error::new("type-mismatch", &args[0].span, message));
+                }
+                values.push(value);
+                Type::Int
+            }
+            Builtin::Push => {
+                let list = self.value(&args[0], None)?;
+                let Type::List(item) = list.ty.clone() else {
+                    let message = format!("`push` needs a list, but this is {}", list.ty);
+                    return Err(Error::new("not-a-list", &args[0].span, message));
+                };
+                values.push(list);
+                values.push(self.value_of(&args[1], &item)?);
+                Type::Nothing
+            }
+            Builtin::Int => {
+                let value = self.value(&args[0], None)?;
+                if value.ty == Type::Int {
+                    let error = Error::new("type-mismatch", &args[0].span, "this is already an int");
+                    return Err(error.hint("use it without `int(...)`"));
+                }
+                if value.ty != Type::Float {
+                    let message = format!("`int` needs a float, but this is {}", value.ty);
+                    return Err(Error::new("type-mismatch", &args[0].span, message));
+                }
+                values.push(value);
+                Type::Int
+            }
+            Builtin::Float => {
+                values.push(self.value_of(&args[0], &Type::Int)?);
+                Type::Float
+            }
+            Builtin::Sqrt => {
+                values.push(self.value_of(&args[0], &Type::Float)?);
+                Type::Float
+            }
+        };
+        Ok(TExpr { ty, kind: TKind::Builtin(builtin, values), line })
+    }
+}
+
+// Only total, side-effect-free evaluations can be folded. A failed
+// operation must still run at the exact point (and line) the user wrote.
+fn const_update(expr: &TExpr, id: usize, old: i64) -> Option<i64> {
+    match &expr.kind {
+        TKind::Int(n) => Some(*n),
+        TKind::Local(x) if *x == id => Some(old),
+        TKind::Negate(a) => const_update(a, id, old)?.checked_neg(),
+        TKind::Binary(op, a, b) => {
+            let a = const_update(a, id, old)?;
+            let b = const_update(b, id, old)?;
+            match op {
+                Op::Add => a.checked_add(b),
+                Op::Sub => a.checked_sub(b),
+                Op::Mul => a.checked_mul(b),
+                Op::Div => a.checked_div(b),
+                Op::Rem => a.checked_rem(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Joins text parts in a balanced tree, so long text needs neither deep recursion nor
+/// repeated copying of the same characters.
+fn join(parts: &mut impl Iterator<Item = TExpr>, count: usize, line: u32) -> TExpr {
+    match count {
+        0 => TExpr { ty: Type::Text, kind: TKind::Text(String::new()), line },
+        1 => parts.next().expect("`count` is the number of parts"),
+        _ => {
+            let left = join(parts, count / 2, line);
+            let right = join(parts, count - count / 2, line);
+            TExpr { ty: Type::Text, kind: TKind::Binary(Op::Add, Box::new(left), Box::new(right)), line }
+        }
+    }
+}
+
+/// Only when the float is exactly the same number, which is always so up to 2 to the power of 53.
+fn literal_to_float(value: &mut TExpr) {
+    if let TKind::Int(n) = value.kind
+        && n as f64 as i128 == i128::from(n)
+    {
+        value.kind = TKind::Float(n as f64);
+        value.ty = Type::Float;
+    }
+}
+
+fn always_returns(body: &[TStmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        TStmt::Return(_) => true,
+        TStmt::If(_, then, otherwise) => always_returns(then) && always_returns(otherwise),
+        _ => false,
+    })
+}
+
+fn count_args(name: &str, expected: usize, args: &[Expr], span: &Span) -> Result<()> {
+    if args.len() == expected {
+        return Ok(());
+    }
+    let s = if expected == 1 { "" } else { "s" };
+    Err(Error::new("wrong-argument-count", span, format!("`{name}` takes {expected} argument{s}, but this gives it {}", args.len())))
+}
+
+fn convert_hint(error: Error, from: &Type, to: &Type) -> Error {
+    match (from, to) {
+        (Type::Int, Type::Float) => error.hint("convert it with `float(...)`"),
+        (Type::Float, Type::Int) => error.hint("convert it with `int(...)`, which drops the part after the point"),
+        (_, Type::Text) => error.hint("convert it with `str(...)`"),
+        _ => error,
+    }
+}
+
+fn suggest<'n>(error: Error, name: &str, known: impl Iterator<Item = &'n str>) -> Error {
+    let limit = if name.chars().count() < 4 { 1 } else { 2 };
+    let best = known.map(|k| (distance(name, k, limit), k)).filter(|(d, _)| *d <= limit).min();
+    match best {
+        Some((_, best)) => error.hint(format!("did you mean `{best}`?")),
+        None => error,
+    }
+}
+
+/// Exact Levenshtein distance up to limit. A path leaving the diagonal
+/// band already costs more than any suggestion we can use.
+fn distance(a: &str, b: &str, limit: usize) -> usize {
+    let too_far = limit + 1;
+    if b.is_empty() {
+        return a.chars().count();
+    }
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let start = i.saturating_sub(limit);
+        if start >= b.len() {
+            return too_far;
+        }
+        let end = (i + limit + 1).min(b.len());
+        let mut diagonal = row[start];
+        row[start] = if start == 0 { i + 1 } else { too_far };
+        for j in start..end {
+            let replace = diagonal + usize::from(x != b[j]);
+            diagonal = row[j + 1];
+            row[j + 1] = replace.min(row[j] + 1).min(diagonal + 1);
+        }
+        if end < b.len() {
+            row[end + 1] = too_far;
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::distance;
+
+    #[test]
+    fn suggestions_keep_insertions_deletions_and_thai() {
+        for (a, b, n) in [("กขค", "กค", 1), ("abc", "a", 2), ("a", "abc", 2),
+                          ("", "ab", 2), ("xy", "", 2), ("aaaaab", "aaaaba", 2), ("book", "book", 0)] {
+            for limit in [1, 2] {
+                assert_eq!(distance(a, b, limit).min(limit + 1), n.min(limit + 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_proven_local_buffers_get_a_reuse_slot() {
+    let source = r#"
+fn leaf() { for i in 0..3 { let inner = [false; i]; print(len(inner)) } }
+fn get() -> [int] {
+  for i in 0..3 { let row = [0; 1]; return row }
+  return [2]
+}
+fn recurse(i: int) {
+  for j in 0..2 {
+    let active = [i; j]
+    if i > 0 { recurse(i - 1) }
+    print(len(active))
+  }
+}
+let out: [[int]] = []
+for i in 0..4 {
+  let work = [1; i]
+  for v in work { print(v) }
+  let grows = [0; i]
+  push(grows, i)
+  let kept = [0; i]
+  if i > 2 { push(out, kept) }
+  let other = [true; i]
+  let alias = other
+}
+"#;
+    let program = crate::front_end(source).unwrap();
+    let counts: Vec<_> = program.functions.iter().map(|f| f.scratch.len()).collect();
+    assert_eq!(counts, [1, 0, 0, 1]);
+}

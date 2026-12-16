@@ -1,0 +1,499 @@
+# มหานครตุ๊กตุ๊ก: โจทย์ 7 ส่วนที่ใช้แค่ความสามารถพื้นฐานของภาษา
+#
+#  1. ทางสั้นสุดระหว่างจุดรับส่ง 16 จุด ในเมือง 20,000 แยก (Dijkstra + binary heap)
+#  2. ทริปที่สั้นที่สุดที่ผ่านครบทุกจุดแล้วกลับที่เดิม (Held-Karp, bitmask DP)
+#  3. รถวิ่งจากอู่ไปสนามบินได้มากสุดกี่คันต่อชั่วโมง (Dinic max flow)
+#  4. รถติดเพิ่มเป็นช่วงถนน แล้วถามจุดที่ติดที่สุด 100,000 ครั้ง (Segment tree)
+#  5. เส้นทางที่วิ่งซ้ำกันยาวที่สุดในประวัติ 100,000 แยก (Suffix array + LCP)
+#  6. จำนวนแบบของค่าโดยสารรวมเมื่อจับคู่ผู้โดยสาร (Number theoretic transform)
+#  7. สมดุลราคา 250 เขตพร้อมกัน (Gaussian elimination)
+
+fn min(a: int, b: int) -> int {
+  if a < b { return a }
+  return b
+}
+
+fn max(a: int, b: int) -> int {
+  if a > b { return a }
+  return b
+}
+
+# ตัวสุ่มที่ให้เลขชุดเดิมทุกครั้งและทุกภาษา
+fn random(seed: [int], limit: int) -> int {
+  seed[0] = (seed[0] * 1103515245 + 12345) % 2147483648
+  return seed[0] / 8 % limit
+}
+
+# ---- 1. ทางสั้นสุด
+
+fn heap_push(heap: [int], size: [int], value: int) {
+  var i = size[0]
+  size[0] += 1
+  while i > 0 {
+    let parent = (i - 1) / 2
+    if heap[parent] <= value { break }
+    heap[i] = heap[parent]
+    i = parent
+  }
+  heap[i] = value
+}
+
+fn heap_pop(heap: [int], size: [int]) -> int {
+  let top = heap[0]
+  size[0] -= 1
+  let n = size[0]
+  let value = heap[n]
+  var i = 0
+  while true {
+    var child = 2 * i + 1
+    if child >= n { break }
+    if child + 1 < n and heap[child + 1] < heap[child] { child += 1 }
+    if heap[child] >= value { break }
+    heap[i] = heap[child]
+    i = child
+  }
+  heap[i] = value
+  return top
+}
+
+fn add_road(first: [int], next: [int], to: [int], cost: [int], a: int, b: int, c: int) {
+  push(to, b)
+  push(cost, c)
+  push(next, first[a])
+  first[a] = len(to) - 1
+}
+
+fn dijkstra(n: int, first: [int], next: [int], to: [int], cost: [int], start: int, heap: [int]) -> [int] {
+  let far = 1_000_000_000_000
+  let dist = [far; n]
+  let size = [0]
+  dist[start] = 0
+  heap_push(heap, size, start)
+  while size[0] > 0 {
+    let key = heap_pop(heap, size)
+    let u = key % n
+    let d = key / n
+    if d > dist[u] { continue }
+    var e = first[u]
+    while e >= 0 {
+      let v = to[e]
+      let through = d + cost[e]
+      if through < dist[v] {
+        dist[v] = through
+        heap_push(heap, size, through * n + v)
+      }
+      e = next[e]
+    }
+  }
+  return dist
+}
+
+# ---- 2. ทริปที่สั้นที่สุด
+
+fn best_tour(k: int, d: [int]) -> int {
+  let far = 1_000_000_000_000
+  let bit = [1; k + 1]
+  for i in 0..k { bit[i + 1] = bit[i] * 2 }
+  let sets = bit[k]
+
+  let has = [false; sets * k]
+  for set in 0..sets {
+    for j in 0..k { has[set * k + j] = set / bit[j] % 2 == 1 }
+  }
+
+  let best = [far; sets * k]
+  best[k] = 0
+  for set in 1..sets {
+    for last in 0..k {
+      let so_far = best[set * k + last]
+      if so_far == far { continue }
+      for stop in 0..k {
+        if has[set * k + stop] { continue }
+        let at = (set + bit[stop]) * k + stop
+        let total = so_far + d[last * k + stop]
+        if total < best[at] { best[at] = total }
+      }
+    }
+  }
+
+  var answer = far
+  for last in 1..k { answer = min(answer, best[(sets - 1) * k + last] + d[last * k]) }
+  return answer
+}
+
+# ---- 3. จำนวนรถสูงสุด
+
+fn add_pipe(first: [int], next: [int], to: [int], room: [int], a: int, b: int, c: int) {
+  add_road(first, next, to, room, a, b, c)
+  add_road(first, next, to, room, b, a, 0)
+}
+
+fn find_levels(first: [int], next: [int], to: [int], room: [int], level: [int], queue: [int], s: int, t: int) -> bool {
+  for i in 0..len(level) { level[i] = -1 }
+  level[s] = 0
+  queue[0] = s
+  var read = 0
+  var write = 1
+  while read < write {
+    let u = queue[read]
+    read += 1
+    var e = first[u]
+    while e >= 0 {
+      let v = to[e]
+      if room[e] > 0 and level[v] < 0 {
+        level[v] = level[u] + 1
+        queue[write] = v
+        write += 1
+      }
+      e = next[e]
+    }
+  }
+  return level[t] >= 0
+}
+
+fn send(u: int, t: int, amount: int, now: [int], next: [int], to: [int], room: [int], level: [int]) -> int {
+  if u == t { return amount }
+  while now[u] >= 0 {
+    let e = now[u]
+    let v = to[e]
+    if room[e] > 0 and level[v] == level[u] + 1 {
+      let sent = send(v, t, min(amount, room[e]), now, next, to, room, level)
+      if sent > 0 {
+        room[e] -= sent
+        if e % 2 == 0 { room[e + 1] += sent } else { room[e - 1] += sent }
+        return sent
+      }
+    }
+    now[u] = next[e]
+  }
+  return 0
+}
+
+fn max_flow(n: int, first: [int], next: [int], to: [int], room: [int], s: int, t: int) -> int {
+  let level = [0; n]
+  let queue = [0; n]
+  let now = [0; n]
+  var total = 0
+  while find_levels(first, next, to, room, level, queue, s, t) {
+    for i in 0..n { now[i] = first[i] }
+    while true {
+      let sent = send(s, t, 1_000_000_000, now, next, to, room, level)
+      if sent == 0 { break }
+      total += sent
+    }
+  }
+  return total
+}
+
+# ---- 4. รถติดเป็นช่วง
+
+fn jam_add(top: [int], added: [int], node: int, l: int, r: int, from: int, to: int, amount: int) {
+  if to <= l or r <= from { return }
+  if from <= l and r <= to {
+    top[node] += amount
+    added[node] += amount
+    return
+  }
+  let middle = (l + r) / 2
+  jam_add(top, added, 2 * node, l, middle, from, to, amount)
+  jam_add(top, added, 2 * node + 1, middle, r, from, to, amount)
+  top[node] = max(top[2 * node], top[2 * node + 1]) + added[node]
+}
+
+fn jam_max(top: [int], added: [int], node: int, l: int, r: int, from: int, to: int) -> int {
+  if to <= l or r <= from { return 0 }
+  if from <= l and r <= to { return top[node] }
+  let middle = (l + r) / 2
+  let left = jam_max(top, added, 2 * node, l, middle, from, to)
+  let right = jam_max(top, added, 2 * node + 1, middle, r, from, to)
+  return max(left, right) + added[node]
+}
+
+# ---- 5. เส้นทางที่วิ่งซ้ำ
+
+fn suffix_array(s: [int], letters: int) -> [int] {
+  let n = len(s)
+  let sorted = [0; n]
+  let count = [0; max(letters, n) + 1]
+  var rank = [0; n]
+  var second = [0; n]
+  var kinds = letters
+
+  for i in 0..n {
+    rank[i] = s[i]
+    count[s[i]] += 1
+  }
+  for i in 1..kinds { count[i] += count[i - 1] }
+  for back in 1..n + 1 {
+    let i = n - back
+    count[rank[i]] -= 1
+    sorted[count[rank[i]]] = i
+  }
+
+  var width = 1
+  while width < n {
+    var p = 0
+    for i in n - width..n {
+      second[p] = i
+      p += 1
+    }
+    for i in 0..n {
+      if sorted[i] >= width {
+        second[p] = sorted[i] - width
+        p += 1
+      }
+    }
+    for i in 0..kinds { count[i] = 0 }
+    for i in 0..n { count[rank[i]] += 1 }
+    for i in 1..kinds { count[i] += count[i - 1] }
+    for back in 1..n + 1 {
+      let i = second[n - back]
+      count[rank[i]] -= 1
+      sorted[count[rank[i]]] = i
+    }
+
+    let old = rank
+    rank = second
+    second = old
+    rank[sorted[0]] = 0
+    kinds = 1
+    for i in 1..n {
+      let a = sorted[i - 1]
+      let b = sorted[i]
+      var a_next = -1
+      var b_next = -1
+      if a + width < n { a_next = old[a + width] }
+      if b + width < n { b_next = old[b + width] }
+      if old[a] != old[b] or a_next != b_next { kinds += 1 }
+      rank[b] = kinds - 1
+    }
+    if kinds == n { break }
+    width *= 2
+  }
+  return sorted
+}
+
+fn longest_repeat(s: [int], sorted: [int]) -> int {
+  let n = len(s)
+  let rank = [0; n]
+  for i in 0..n { rank[sorted[i]] = i }
+  var same = 0
+  var longest = 0
+  for i in 0..n {
+    if rank[i] == 0 {
+      same = 0
+      continue
+    }
+    let j = sorted[rank[i] - 1]
+    while i + same < n and j + same < n and s[i + same] == s[j + same] { same += 1 }
+    longest = max(longest, same)
+    if same > 0 { same -= 1 }
+  }
+  return longest
+}
+
+# ---- 6. จำนวนแบบของค่าโดยสาร (คำตอบเป็นเศษจากการหารด้วย 998244353)
+
+fn power(base: int, times: int) -> int {
+  var result = 1
+  var b = base
+  var t = times
+  while t > 0 {
+    if t % 2 == 1 { result = result * b % 998244353 }
+    b = b * b % 998244353
+    t /= 2
+  }
+  return result
+}
+
+fn transform(a: [int], backwards: bool) {
+  let n = len(a)
+  let swap = [0; n]
+  for i in 1..n {
+    swap[i] = swap[i / 2] / 2 + i % 2 * (n / 2)
+    if i < swap[i] {
+      let old = a[i]
+      a[i] = a[swap[i]]
+      a[swap[i]] = old
+    }
+  }
+  var size = 2
+  while size <= n {
+    var root = power(3, 998244352 / size)
+    if backwards { root = power(root, 998244351) }
+    let half = size / 2
+    var start = 0
+    while start < n {
+      var w = 1
+      for j in start..start + half {
+        let u = a[j]
+        let v = a[j + half] * w % 998244353
+        var sum = u + v
+        if sum >= 998244353 { sum -= 998244353 }
+        var difference = u - v
+        if difference < 0 { difference += 998244353 }
+        a[j] = sum
+        a[j + half] = difference
+        w = w * root % 998244353
+      }
+      start += size
+    }
+    size *= 2
+  }
+  if backwards {
+    let scale = power(n, 998244351)
+    for i in 0..n { a[i] = a[i] * scale % 998244353 }
+  }
+}
+
+# ---- 7. สมดุลราคา
+
+fn solve(n: int, m: [float], b: [float]) {
+  for column in 0..n {
+    var pivot = column
+    for row in column + 1..n {
+      if size_of(m[row * n + column]) > size_of(m[pivot * n + column]) { pivot = row }
+    }
+    for j in 0..n {
+      let old = m[column * n + j]
+      m[column * n + j] = m[pivot * n + j]
+      m[pivot * n + j] = old
+    }
+    let old = b[column]
+    b[column] = b[pivot]
+    b[pivot] = old
+    for row in column + 1..n {
+      let f = m[row * n + column] / m[column * n + column]
+      for j in column..n { m[row * n + j] -= f * m[column * n + j] }
+      b[row] -= f * b[column]
+    }
+  }
+  for back in 1..n + 1 {
+    let row = n - back
+    var sum = b[row]
+    for j in row + 1..n { sum -= m[row * n + j] * b[j] }
+    b[row] = sum / m[row * n + row]
+  }
+}
+
+fn size_of(x: float) -> float {
+  if x < 0 { return -x }
+  return x
+}
+
+# ---- รันทั้งเมือง
+
+let seed = [20261215]
+var t = clock()
+
+let crossings = 20_000
+let roads = 60_000
+let first = [-1; crossings]
+let next: [int] = []
+let to: [int] = []
+let cost: [int] = []
+for i in 1..crossings + roads {
+  var a = i - 1
+  var b = i
+  if i >= crossings {
+    a = random(seed, crossings)
+    b = random(seed, crossings)
+  }
+  let c = 1 + random(seed, 1000)
+  add_road(first, next, to, cost, a, b, c)
+  add_road(first, next, to, cost, b, a, c)
+}
+let k = 16
+let stops = [0; k]
+for i in 0..k { stops[i] = random(seed, crossings) }
+let heap = [0; len(to) + 1]
+let between = [0; k * k]
+var all = 0
+for i in 0..k {
+  let dist = dijkstra(crossings, first, next, to, cost, stops[i], heap)
+  for j in 0..k { between[i * k + j] = dist[stops[j]] }
+  for x in dist { all = (all * 31 + x) % 1_000_000_007 }
+}
+print("1 shortest paths {all}")
+print("time 1 {clock() - t}")
+
+t = clock()
+print("2 best tour {best_tour(k, between)}")
+print("time 2 {clock() - t}")
+
+t = clock()
+let layers = 60
+let width = 60
+let nodes = layers * width + 2
+let pipe_first = [-1; nodes]
+let pipe_next: [int] = []
+let pipe_to: [int] = []
+let room: [int] = []
+for i in 0..width {
+  add_pipe(pipe_first, pipe_next, pipe_to, room, nodes - 2, i, 1_000_000)
+  add_pipe(pipe_first, pipe_next, pipe_to, room, nodes - 3 - i, nodes - 1, 1_000_000)
+}
+for layer in 0..layers - 1 {
+  for i in 0..width * 12 {
+    let a = layer * width + i % width
+    let b = (layer + 1) * width + random(seed, width)
+    add_pipe(pipe_first, pipe_next, pipe_to, room, a, b, 1 + random(seed, 1000))
+  }
+}
+print("3 max flow {max_flow(nodes, pipe_first, pipe_next, pipe_to, room, nodes - 2, nodes - 1)}")
+print("time 3 {clock() - t}")
+
+t = clock()
+let streets = 131_072
+let top = [0; 2 * streets]
+let added = [0; 2 * streets]
+var jams = 0
+for i in 0..100_000 {
+  var a = random(seed, streets)
+  var b = random(seed, streets)
+  jam_add(top, added, 1, 0, streets, min(a, b), max(a, b) + 1, 1 + random(seed, 100))
+  a = random(seed, streets)
+  b = random(seed, streets)
+  jams = (jams * 31 + jam_max(top, added, 1, 0, streets, min(a, b), max(a, b) + 1)) % 1_000_000_007
+}
+print("4 traffic jams {jams}")
+print("time 4 {clock() - t}")
+
+t = clock()
+let trips = 100_000
+let history = [0; trips]
+for i in 0..trips { history[i] = random(seed, 1000) / 250 }
+for i in 0..5_000 { history[70_000 + i] = history[20_000 + i] }
+let sorted = suffix_array(history, 4)
+var order = 0
+for x in sorted { order = (order * 31 + x) % 1_000_000_007 }
+print("5 longest repeat {longest_repeat(history, sorted)} {order}")
+print("time 5 {clock() - t}")
+
+t = clock()
+let fares = 60_000
+let ways = [0; 131_072]
+for i in 0..fares { ways[i] = random(seed, 1000) }
+var by_hand = 0
+for i in 0..fares { by_hand = (by_hand + ways[i] * ways[fares - 1 - i]) % 998244353 }
+transform(ways, false)
+for i in 0..len(ways) { ways[i] = ways[i] * ways[i] % 998244353 }
+transform(ways, true)
+var mixed = 0
+for x in ways { mixed = (mixed * 31 + x) % 1_000_000_007 }
+print("6 fares {mixed} {ways[fares - 1] == by_hand}")
+print("time 6 {clock() - t}")
+
+t = clock()
+let zones = 250
+let m = [0.0; zones * zones]
+let prices = [0.0; zones]
+for i in 0..zones {
+  for j in 0..zones { m[i * zones + j] = float(random(seed, 2000) - 1000) / 100 }
+  prices[i] = float(random(seed, 2000) - 1000)
+}
+solve(zones, m, prices)
+var sum = 0.0
+for x in prices { sum += x * x }
+print("7 prices {int(sum * 1000)}")
+print("time 7 {clock() - t}")

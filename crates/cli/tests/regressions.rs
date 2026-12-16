@@ -1,0 +1,346 @@
+//! Mistakes that were once in Tuktuk itself. Each test keeps one from coming back.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Output {
+    out: String,
+    err: String,
+    code: Option<i32>,
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tuktuk-regressions-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn tuktuk(command: &str, dir: &Path, file: &str) -> Output {
+    let o = Command::new(env!("CARGO_BIN_EXE_tuktuk")).args([command, file]).current_dir(dir).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
+    Output { out: text(o.stdout), err: text(o.stderr), code: o.status.code() }
+}
+
+#[track_caller]
+fn run(name: &str, source: &str) -> Output {
+    let dir = folder(name);
+    std::fs::write(dir.join("app.tuk"), source).unwrap();
+    let o = tuktuk("run", &dir, "app.tuk");
+    std::fs::remove_dir_all(dir).unwrap();
+    o
+}
+
+#[track_caller]
+fn prints(name: &str, source: &str, expected: &str) {
+    let o = run(name, source);
+    assert_eq!((o.err.as_str(), o.out.trim_end(), o.code), ("", expected, Some(0)));
+}
+
+/// Exactly these errors, in this order, each given as `code line:column`.
+#[track_caller]
+fn mistakes(name: &str, source: &str, expected: &[&str]) -> String {
+    let o = run(name, source);
+    let codes = o.err.lines().filter_map(|l| l.strip_prefix("error[")?.split(']').next());
+    let places = o.err.lines().filter_map(|l| l.trim().strip_prefix("--> app.tuk:"));
+    let found: Vec<String> = codes.zip(places).map(|(code, place)| format!("{code} {place}")).collect();
+    assert_eq!(found, expected, "{}", o.err);
+    assert_eq!(o.code, Some(1), "{}", o.err);
+    o.err
+}
+
+#[test]
+fn huge_functions_are_an_error_not_a_panic() {
+    let list = |count: usize, item: &dyn Fn(usize) -> String| (0..count).map(item).collect::<Vec<_>>();
+    let params = |n| list(n, &|i| format!("a{i}: int")).join(", ");
+    let ones = |n| list(n, &|_| "1".into()).join(", ");
+    prints("01-most", &format!("fn f({}) -> int {{ return a254 }}\nprint(f({}))", params(255), ones(255)), "1");
+    let o = run("01-params", &format!("fn f({}) -> int {{ return 1 }}\nprint(f({}))", params(65_537), ones(65_537)));
+    assert!(o.code == Some(1) && o.err.starts_with("error[too-complex]"), "{:.500}", o.err);
+
+    let vars = list(66_000, &|i| format!("var a{i} = 0\n")).concat();
+    let changes = list(66_000, &|i| format!("a{i} += 1\n")).concat();
+    let o = run("01-variables", &format!("{vars}for i in 0..2 {{\n{changes}}}\nprint(a0)"));
+    assert!(o.code == Some(1) && o.err.starts_with("error[too-complex]"), "{:.500}", o.err);
+}
+
+#[test]
+fn build_never_replaces_the_source() {
+    let dir = folder("02");
+    let source = "print(\"mine\")";
+    for name in ["victim.exe", "victim.EXE", "victim.Exe"] {
+        std::fs::write(dir.join(name), source).unwrap();
+        let o = tuktuk("build", &dir, name);
+        // Elsewhere programs have no ending, so these names are safe there.
+        if cfg!(windows) {
+            assert_eq!(o.code, Some(1), "{name}");
+            assert!(o.err.contains("its own source"), "{}", o.err);
+        }
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), source, "{name}");
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_build_leaves_nothing_behind() {
+    let dir = folder("02-failed");
+    std::fs::write(dir.join("app.tuk"), "print(1)").unwrap();
+    // A folder is in the way, so the finished program can't get its name.
+    std::fs::create_dir(dir.join(format!("app{}", std::env::consts::EXE_SUFFIX))).unwrap_or_default();
+    if cfg!(windows) {
+        let o = tuktuk("build", &dir, "app.tuk");
+        assert_eq!(o.code, Some(1), "{}", o.out);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "only the source and the folder");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn whole_numbers_never_change_meaning_silently() {
+    let help = mistakes("03-divide", "let half: float = 1 / 2", &["type-mismatch 1:19"]);
+    assert!(help.contains("1.0 / 2"), "{help}");
+    mistakes("03-rest", "let x: float = 5 % 2", &["type-mismatch 1:16"]);
+    mistakes("03-variable", "let a = 1\nlet y: float = a + 2", &["type-mismatch 2:16"]);
+    mistakes("03-argument", "print(sqrt(9 / 2))", &["type-mismatch 1:12"]);
+    mistakes("03-compound", "var x = 1.5\nx += 1 / 2", &["mixed-types 2:1"]);
+    // A float can't hold these exactly.
+    mistakes("03-big", "let x: float = 9007199254740993", &["type-mismatch 1:16"]);
+    let help = mistakes("03-int", "print(int(9223372036854775807))", &["type-mismatch 1:11"]);
+    assert!(help.contains("already an int"), "{help}");
+    prints("03-right", "let a: float = 3\nlet b: float = -3\nprint(a / 2)\nprint(b)\nprint(1 / 2)\nprint(1.0 / 2)\nprint(2 * 1.5)\nlet xs: [float] = [1, 2.5]\nprint(xs)\nprint(sqrt(16))\nprint(float(9007199254740993))", "1.5\n-3.0\n0\n0.5\n3.0\n[1.0, 2.5]\n4.0\n9007199254740992.0");
+}
+
+#[test]
+fn a_loop_visits_the_items_the_list_had_at_the_start() {
+    prints("04", "let xs = [1, 2]\nfor x in xs {\n  push(xs, x * 10)\n  xs[1] = 7\n  print(x)\n}\nprint(xs)", "1\n7\n[1, 7, 10, 70]");
+}
+
+#[test]
+fn a_mistake_in_a_block_hides_nothing_outside_it() {
+    mistakes("06", "if true {\n  let x = nope\n  print(x)\n}\nprint(x)", &["unknown-name 2:11", "unknown-name 5:7"]);
+    // The inner `x` is broken, so nothing is known about it, whatever the outer one is.
+    mistakes("06-inner", "let x = 1\nif true {\n  let x = nope\n  print(x + \"a\")\n}", &["unknown-name 3:11"]);
+}
+
+#[test]
+fn a_second_definition_is_one_mistake() {
+    mistakes("07", "let x = 1\nlet x = \"hi\"\nprint(x + 1)\nprint(x + \"a\")", &["already-defined 2:5"]);
+    mistakes("07-param", "fn f(a: int, a: text) {\n  print(a + 1)\n  print(a + \"a\")\n}", &["already-defined 1:14"]);
+}
+
+#[test]
+fn small_mistakes_stay_fixed() {
+    mistakes("09a", "var x = 1\n(((x))) = 5", &["bad-target 2:4"]);
+    mistakes("09b", "print(\"{1 # comment}\")", &["bad-text 1:8"]);
+    prints("09b-hash", "print(\"# {1}\") # comment", "# 1");
+    prints("09c", r#"print(["a\"b", "line1\nline2", "c\\d\te", "ที่"])"#, r#"["a\"b", "line1\nline2", "c\\d\te", "ที่"]"#);
+    let shown = mistakes("09d", "var x = 1\nx += \"hi\"", &["mixed-types 2:1"]);
+    assert!(shown.contains("| ^^^^^^^^^\n"), "{shown}");
+    let shown = mistakes("09e", "fn print() { }", &["already-defined 1:4"]);
+    assert!(!shown.contains("drop `let`"), "{shown}");
+    let shown = mistakes("09e-twice", "fn a() { }\nfn a() { }", &["already-defined 2:4"]);
+    assert!(!shown.contains("drop `let`"), "{shown}");
+    let shown = mistakes("09e-float", "print(1.0e500)", &["number-too-big 1:7"]);
+    assert!(!shown.contains("1.0e30"), "{shown}");
+    for (name, source) in [("09f-nan", "let z = 0.0\nprint(int(z / z))"), ("09f-inf", "let z = 0.0\nprint(int(1.0 / z))")] {
+        let shown = mistakes(name, source, &["result-too-big 2"]);
+        assert!(!shown.contains("use float"), "{shown}");
+        assert_eq!(shown.contains("isn't a number"), name == "09f-nan", "{shown}");
+    }
+}
+
+#[test]
+fn checking_time_grows_with_the_file_not_its_square() {
+    let dir = folder("10");
+    std::fs::write(dir.join("app.tuk"), format!("var x = 1\n{}", "x = x + 1 - 1\n".repeat(10_000))).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(tuktuk("check", &dir, "app.tuk").code, Some(0));
+    let seconds = start.elapsed().as_secs_f64();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(seconds < 5.0, "{seconds:.1} s for 10,000 lines");
+}
+
+#[test]
+fn typed_list_storage_survives_growth_and_aliasing() {
+    prints("widths", r#"
+let flags = [true; 9]
+let rows = [flags, [false, true]]
+for i in 0..200 { push(rows[0], i % 2 == 0) }
+flags[8] = false
+var total = 0
+for f in flags { if f { total += 1 } }
+print(total)
+print(rows[1])
+let x = [1.5, -0.0]
+push(x, 2.25)
+x[0] *= x[2]
+print(x)"#, "108\n[false, true]\n[3.375, -0.0, 2.25]");
+    mistakes("bad-byte-count", "let x = [false; -1]", &["bad-list-size 1"]);
+}
+
+#[test]
+fn conditions_short_circuit_across_loop_edges() {
+    prints("branches", r#"
+fn tick(c: [int]) -> bool { c[0] += 1; return c[0] < 4 }
+let c = [0]
+while not (false or not tick(c)) and c[0] < 10 {
+  if c[0] == 1 or false and 1 / 0 == 2 { continue }
+  print(c[0])
+}
+print(c[0])"#, "2\n3\n4");
+}
+
+#[test]
+fn recursive_inline_preserves_call_arguments_and_error_lines() {
+    prints("self-inline", "fn f(n: int) -> int { if n < 2 { return n }; return f(n - 1) + f(n - 2) }\nprint(f(15))", "610");
+    mistakes("self-fails", "fn f(n: int) -> int {\nif n == 0 { return 1 / n }\nreturn f(n - 1)\n}\nprint(f(2))", &["divide-by-zero 2"]);
+}
+
+#[test]
+fn conditional_arithmetic_checks_only_the_chosen_line() {
+    let prior = "let big = 9223372036854775807\nvar v = 0\nif big > 0 { v = (big -\n  1) * 0 + (1 +\n  big) } else { v = 1 }\nprint(v)";
+    mistakes("line", prior, &["result-too-big 4"]);
+    let step = "if x % 2 == 0 { x = x / 2 } else { x = (3 * x\n + 1) }\nprint(x)";
+    prints("even-negative", &format!("var x = -9223372036854775807 - 1\n{step}"), "-4611686018427387904");
+    mistakes("odd-big", &format!("var x = 3074457345618258603\n{step}"), &["result-too-big 2"]);
+    prints("wrap", "var a = -8\nif a < 0 { a += 10 }\nif a >= 2 { a -= 2 }\nprint(a)", "0");
+    mistakes("no-proof", "var a = 9223372036854775807\nif a >= 2 { a -= -1 }", &["result-too-big 2"]);
+}
+
+#[test]
+fn row_loops_check_aliases_tails_and_first_failure() {
+    prints("row", r#"
+let d = [0.0; 19]
+let s = [1.5; 19]
+for j in 1..19 { d[j] += 2.0 * s[j] }
+for j in 0..18 { d[1 + j] += 1.0 * d[j] }
+print(d[18])
+for j in -2..3 { d[2 + j] -= 1.0 * d[12 + j] }
+print(d[0])
+let m = 9223372036854775807
+for j in 1..1 { d[m * 2 + j] -= 2.0 * s[j] }
+for j in 1..2 { d[0 * j + j] += 1.0 * s[j] }
+print(d[1])"#, "54.0\n-30.0\n-28.5");
+    mistakes("row-end", "let a = [1.0; 4]\nfor j in 0..6 { a[j] -= 2.0 * a[2 + j] }", &["index-out-of-range 2"]);
+    mistakes("row-overflow", "let m = 9223372036854775807\nlet a = [1.0]\nfor j in 0..1 { a[m * 2 + j] += 1.0 * a[j] }", &["result-too-big 3"]);
+}
+
+#[test]
+fn adjacent_updates_preserve_failures_and_effects() {
+    prints("adjacent", "var x = 1_000\nx = x + x * 2\nx /= 3\nprint(x)\nx += 2\nprint(x)", "1000\n1002");
+    prints("called", "fn f() -> int { print(7); return 2 }\nvar a = 1\na = f()\na += 1\nprint(a)", "7\n3");
+    mistakes("early-failure", "var a = 1\na += 9223372036854775807\na -= 1", &["result-too-big 2"]);
+    mistakes("zero-div", "var a = 0\na = 1 / a\na = 4", &["divide-by-zero 2"]);
+    prints("rewind", "if true { print(1) }\n\nprint(2)\nif false { print(3) }\n\nelse { print(4) }", "1\n2\n4");
+}
+
+#[cfg(windows)]
+#[test]
+fn long_thai_filename_has_room_for_build_temp() {
+    let dir = folder("long-thai");
+    let name = format!("{}.tuk", "ท".repeat(249));
+    std::fs::write(dir.join(&name), "print(1)").unwrap();
+    let o = tuktuk("build", &dir, &name);
+    assert_eq!(o.code, Some(0), "{}", o.err);
+    assert!(dir.join(name).with_extension("exe").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inline_text_keeps_utf8_and_long_text_handles() {
+    prints("short-text", r#"
+let texts = ["", "กข!", "กขค", "1234567", "12345678"]
+for i in 0..1000 { push(texts, "ข้อความ {i}") }
+print(texts[2] == "ก" + "ขค")
+print(len(texts[1]))
+print(texts[4])
+print(str(-999999) + str(9999999))
+print(str(-1000000) + str(10000000))
+print(texts[1004])"#, "true\n3\n12345678\n-9999999999999\n-100000010000000\nข้อความ 999");
+    prints("short-zero", "print(len(\"a\0b\"))\nprint(\"a\0b\" == \"a\")", "3\nfalse");
+}
+
+#[test]
+fn loop_buffers_reset_every_element_and_keep_distinct_slots() {
+    prints("temporary-lists", r#"
+var total = 0
+for i in 0..12 {
+  let xs = [i; i % 4]
+  let flags = [i % 2 == 0; 5]
+  let ys = [float(i); 3]
+  if len(xs) > 0 {
+    for x in xs { total += x }
+    xs[0] = -999
+  }
+  if flags[0] { total += 100 }
+  flags[0] = false
+  total += int(ys[0])
+  ys[0] = -100.0
+}
+print(total)"#, "780");
+    prints("nested-buffers", r#"
+var x = 0
+for i in 0..5 {
+  let a = [i; 4]
+  for j in 0..3 {
+    let b = [j; 4]
+    b[1] += a[2]
+    x += b[1]
+  }
+  x += a[2]
+}
+print(x)"#, "55");
+}
+
+#[test]
+fn loop_buffers_keep_escaping_and_growing_lists_independent() {
+    prints("list-history", r#"
+fn remember(history: [[int]], row: [int]) { push(history, row) }
+let history: [[int]] = []
+for k in 0..3 {
+  let a = [k; 2]
+  push(history, a)
+  let b = [k + 10; 1]
+  let alias = b
+  push(history, alias)
+  let c = [k + 20; 1]
+  remember(history, c)
+  let d = [k; 0]
+  push(d, k + 30)
+  push(history, d)
+}
+history[0][0] = 9
+print(history)"#, "[[9, 0], [10], [20], [30], [1, 1], [11], [21], [31], [2, 2], [12], [22], [32]]");
+    prints("recursive-buffer", r#"
+fn f(i: int) -> int {
+  for k in 0..1 {
+    let row = [i; 2]
+    if i == 0 { return 0 }
+    let n = f(i - 1)
+    return row[1] + n
+  }
+  return -1
+}
+print(f(10))"#, "55");
+}
+
+#[test]
+fn loop_buffer_preserves_evaluation_order_and_failure_sites() {
+    prints("buffer-evaluation", r#"
+fn say(n: int) -> int { print(n); return n }
+for i in 0..0 { let a = [say(7); -1] }
+for i in 0..3 {
+  if i == 1 { continue }
+  let a = [say(i); say(1)]
+  print(a[0])
+}"#, "0\n1\n0\n2\n1\n2");
+    mistakes("bad-buffer", "for i in 0..4 {\nlet a = [1; 1 - i]\nprint(len(a))\n}", &["bad-list-size 2"]);
+    mistakes("buffer-bounds", "for i in 0..2 {\nlet a = [3; 2-i]\nprint(a[1])\n}", &["index-out-of-range 3"]);
+}
+
+#[test]
+fn invalid_list_sizes_stop_at_the_original_line() {
+    mistakes("negative-list", "let n = -1\nlet a = [true; n]\nprint(len(a))", &["bad-list-size 2"]);
+    mistakes("oversize-list", "let a = [0; 9223372036854775807]\nprint(len(a))", &["bad-list-size 1"]);
+    mistakes("oversize-loop", "for i in 0..2 {\nlet a = [0; i * 9223372036854775807]\nprint(len(a))\n}", &["bad-list-size 2"]);
+}

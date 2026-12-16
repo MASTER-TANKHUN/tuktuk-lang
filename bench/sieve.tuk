@@ -1,0 +1,19 @@
+let n = 50_000_000
+let prime = [true; n + 1]
+var i = 2
+while i * i <= n {
+  if prime[i] {
+    var k = i * i
+    while k <= n {
+      prime[k] = false
+      k += i
+    }
+  }
+  i += 1
+}
+
+var count = 0
+for i in 2..n + 1 {
+  if prime[i] { count += 1 }
+}
+print(count)

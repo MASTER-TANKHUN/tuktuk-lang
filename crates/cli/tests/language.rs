@@ -1,0 +1,393 @@
+//! Runs real programs through the real `tuktuk` command.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Output {
+    out: String,
+    err: String,
+    code: i32,
+}
+
+fn temp_dir() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tuktuk-test-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn finish(mut cmd: Command) -> Output {
+    let o = cmd.output().unwrap();
+    Output {
+        out: String::from_utf8(o.stdout).unwrap(),
+        err: String::from_utf8(o.stderr).unwrap(),
+        code: o.status.code().unwrap(),
+    }
+}
+
+fn tuktuk(command: &str, source: &str) -> Output {
+    let dir = temp_dir();
+    let file = dir.join("app.tuk");
+    std::fs::write(&file, source).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuktuk"));
+    cmd.arg(command).arg(&file);
+    let o = finish(cmd);
+    std::fs::remove_dir_all(dir).unwrap();
+    o
+}
+
+#[track_caller]
+fn prints(source: &str, expected: &str) {
+    let o = tuktuk("run", source);
+    assert_eq!((o.err.as_str(), o.code), ("", 0), "program failed");
+    assert_eq!(o.out.trim_end(), expected);
+}
+
+/// The program stops with an error that contains every one of `parts`.
+#[track_caller]
+fn fails(source: &str, parts: &[&str]) {
+    let o = tuktuk("run", source);
+    assert_eq!(o.code, 1, "expected a clean error, got code {} and:\n{}", o.code, o.err);
+    for part in parts {
+        assert!(o.err.contains(part), "missing {part:?} in:\n{}", o.err);
+    }
+}
+
+// ---- values and operators
+
+#[test]
+fn arithmetic_follows_precedence() {
+    prints("print(2 + 3 * 4 - 10 / 3)\nprint((2 + 3) * 4)\nprint(-7 / 2)\nprint(-7 % 3)\nprint(1_000_000)", "11\n20\n-3\n-1\n1000000");
+}
+
+#[test]
+fn floats_print_with_a_decimal_point() {
+    prints("print(1.5 + 2.5)\nprint(sqrt(2.0))\nprint(float(3) / 2.0)\nprint(int(3.9))", "4.0\n1.4142135623730951\n1.5\n3");
+}
+
+#[test]
+fn whole_number_literals_fit_into_floats() {
+    prints("let r = 2.5\nprint(2 * r)\nlet x: float = 3\nprint(x)\nprint(-1 + r)", "5.0\n3.0\n1.5");
+}
+
+#[test]
+fn comparisons_and_logic() {
+    prints("print(1 < 2 and 2 <= 2)\nprint(not (1 == 1) or 3 != 3)\nprint(1.5 > 1.0)", "true\nfalse\ntrue");
+}
+
+#[test]
+fn float_arithmetic_and_comparisons() {
+    prints("let a = 1.5\nlet b = 2.5\nprint(a - b)\nprint(-a)\nprint(a * b)\nvar c = a\nc -= 1\nprint(c)", "-1.0\n-1.5\n3.75\n0.5");
+    let all = "print(\"{x < y} {x <= y} {x > y} {x >= y} {x == y} {x != y}\")";
+    for (x, y, expected) in [
+        ("1.5", "2.5", "true true false false false true"),
+        ("2.5", "1.5", "false false true true false true"),
+        ("1.5", "1.5", "false true false true true false"),
+        ("0.0 / 0.0", "1.5", "false false false false false true"),
+    ] {
+        prints(&format!("let x = {x}\nlet y = {y}\n{all}"), expected);
+    }
+    prints("print(true == true)\nprint(true != true)\nprint(true == false)", "true\nfalse\nfalse");
+}
+
+#[test]
+fn the_clock_moves_forward() {
+    prints("let a = clock()\nwhile clock() < a + 0.02 { }\nlet b = clock()\nprint(a >= 0.0 and a < 1.0)\nprint(b - a >= 0.02 and b < 30.0)", "true\ntrue");
+}
+
+#[test]
+fn and_or_skip_the_right_side_when_decided() {
+    prints("fn loud() -> bool { print(\"called\"); return true }\nprint(false and loud())\nprint(true or loud())\nprint(true and loud())", "false\ntrue\ncalled\ntrue");
+}
+
+#[test]
+fn text_joins_compares_and_counts_characters() {
+    prints("let a = \"sa\" + \"wat\"\nprint(a)\nprint(a == \"sawat\")\nprint(a != \"sawat\")\nprint(len(\"กขค\"))", "sawat\ntrue\nfalse\n3");
+}
+
+#[test]
+fn text_interpolates_any_value() {
+    prints("let name = \"ตุ๊กตุ๊ก\"\nlet n = 3\nprint(\"{name} x{n + 1} {1.5} {n > 2} {[1, 2]}\")\nprint(\"\\{n\\} \\\"q\\\" a\\tb\")", "ตุ๊กตุ๊ก x4 1.5 true [1, 2]\n{n} \"q\" a\tb");
+}
+
+#[test]
+fn names_can_be_thai() {
+    prints("let ราคา = 50\nlet จำนวน = 3\nprint(ราคา * จำนวน)", "150");
+}
+
+// ---- variables and control flow
+
+#[test]
+fn variables_change_and_scopes_shadow() {
+    prints("var x = 1\nx += 4\nx *= 3\nx -= 1\nx /= 2\nif true {\n  let x = 99\n  print(x)\n}\nprint(x)", "99\n7");
+}
+
+#[test]
+fn if_else_chains() {
+    prints("fn size(n: int) -> text {\n  if n < 10 { return \"small\" } else if n < 100 { return \"medium\" } else { return \"large\" }\n}\nprint(size(5))\nprint(size(50))\nprint(size(500))", "small\nmedium\nlarge");
+}
+
+#[test]
+fn loops_break_and_continue() {
+    prints("var total = 0\nfor i in 0..10 {\n  if i == 3 { continue }\n  if i == 6 { break }\n  total += i\n}\nprint(total)\nvar n = 0\nwhile true {\n  n += 1\n  if n < 5 { continue }\n  break\n}\nprint(n)\nfor i in 5..5 { print(\"never\") }", "12\n5");
+}
+
+#[test]
+fn recursion_and_calls_before_definition() {
+    prints("print(fib(20))\nprint(even(10))\nfn fib(n: int) -> int {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\nfn even(n: int) -> bool { if n == 0 { return true }; return odd(n - 1) }\nfn odd(n: int) -> bool { if n == 0 { return false }; return even(n - 1) }", "6765\ntrue");
+}
+
+#[test]
+fn functions_take_every_type() {
+    prints("fn show(a: int, b: float, c: bool, d: text, e: [int]) {\n  print(\"{a} {b} {c} {d} {e}\")\n}\nshow(1, 2, true, \"x\", [3])", "1 2.0 true x [3]");
+}
+
+// ---- lists
+
+#[test]
+fn lists_grow_index_and_iterate() {
+    prints("let xs = [10, 20]\npush(xs, 30)\nxs[0] = 11\nxs[1] += 5\nprint(xs)\nprint(len(xs))\nvar sum = 0\nfor x in xs {\n  if x == 25 { continue }\n  sum += x\n}\nprint(sum)", "[11, 25, 30]\n3\n41");
+}
+
+#[test]
+fn lists_hold_every_type() {
+    prints("let b = [true, false]\nb[1] = true\nprint(b)\nprint([1.5, 2])\nprint([\"a\", \"b\"])\nlet grid = [[1, 2], [3]]\npush(grid[1], 4)\nprint(grid)\nlet empty: [int] = []\nprint(empty)\nprint([0; 3])", "[true, true]\n[1.5, 2.0]\n[\"a\", \"b\"]\n[[1, 2], [3, 4]]\n[]\n[0, 0, 0]");
+}
+
+#[test]
+fn loops_go_through_lists_of_every_type() {
+    prints("for x in [1.5, 2] { print(x) }\nfor b in [true, false] { print(b) }\nlet none: [text] = []\nfor t in none { print(t) }\nfor row in [[1], [2, 3]] { print(len(row)) }", "1.5\n2.0\ntrue\nfalse\n1\n2");
+}
+
+#[test]
+fn a_function_without_a_value_can_return_early() {
+    prints("fn show(n: int) {\n  if n < 0 { return }\n  print(n)\n}\nshow(-1)\nshow(1)", "1");
+}
+
+#[test]
+fn compound_assignment_evaluates_the_index_once() {
+    prints("let xs = [0, 0]\nlet calls = [0]\nfn next(c: [int]) -> int { c[0] += 1; return c[0] - 1 }\nxs[next(calls)] += 7\nprint(xs)\nprint(calls)", "[7, 0]\n[1]");
+}
+
+#[test]
+fn a_value_that_grows_the_list_does_not_break_the_write() {
+    prints("let xs = [1]\nfn grow(l: [int]) -> int { for i in 0..1000 { push(l, i) }; return 5 }\nxs[0] = grow(xs)\nprint(xs[0])\nprint(len(xs))", "5\n1001");
+}
+
+// ---- programs that stop with an error
+
+#[test]
+fn runtime_errors_name_the_problem_and_the_line() {
+    fails("let a = 1\nlet b = 0\nprint(a / b)", &["divide by zero", "app.tuk:3"]);
+    fails("let b = 0\nprint(5 % b)", &["divide by zero", "app.tuk:2"]);
+    fails("let xs = [1, 2, 3]\nprint(xs[3])", &["index 3", "3 items", "app.tuk:2"]);
+    fails("let xs = [1]\nxs[-1] = 2", &["index -1", "app.tuk:2"]);
+    fails("let n = -1\nprint([0; n])", &["-1", "app.tuk:2"]);
+    fails("print(int(1.0e300))", &["too big for an int", "app.tuk:1"]);
+}
+
+#[test]
+fn integer_overflow_stops_instead_of_wrapping() {
+    let max = "var m = 9223372036854775807\n";
+    fails(&format!("{max}m += 1"), &["too big for an int", "app.tuk:2"]);
+    fails(&format!("{max}m = m * 2"), &["too big for an int"]);
+    fails(&format!("{max}m = -m - 2"), &["too big for an int"]);
+    fails(&format!("{max}m = -m - 1\nprint(m / -1)"), &["too big for an int", "app.tuk:3"]);
+    fails(&format!("{max}m = -m - 1\nprint(-m)"), &["too big for an int", "app.tuk:3"]);
+    prints(&format!("{max}m = -m - 1\nlet d = -1\nprint(m % d)"), "0");
+}
+
+#[test]
+fn endless_recursion_is_an_error_not_a_crash() {
+    fails("fn f(n: int) -> int { return f(n + 1) + 1 }\nprint(f(0))", &["too deep", "app.tuk:1"]);
+}
+
+#[test]
+fn output_before_an_error_is_kept() {
+    let o = tuktuk("run", "print(\"before\")\nlet z = 0\nprint(1 / z)");
+    assert_eq!((o.out.trim_end(), o.code), ("before", 1));
+}
+
+// ---- mistakes found before running
+
+#[test]
+fn mistakes_are_found_before_anything_runs() {
+    let o = tuktuk("run", "print(\"started\")\nprint(nme)");
+    assert_eq!((o.out.as_str(), o.code), ("", 1));
+}
+
+#[test]
+fn errors_point_at_the_code_and_suggest_a_fix() {
+    fails("let name = 1\nprint(nme)", &["app.tuk:2:7", "print(nme)", "^^^", "did you mean `name`"]);
+    fails("pritn(1)", &["did you mean `print`"]);
+    fails("let x = 1\nx = 2", &["`x`", "var x"]);
+    fails("print(1 + \"a\")", &["int", "text"]);
+    fails("print(2 * \"3\")", &["int", "text", "without the quotes"]);
+    fails("let a = 1\nlet b = 2.0\nprint(a + b)", &["float(...)"]);
+    fails("if 1 { }", &["bool"]);
+    fails("let x = 1\nif x = 2 { }", &["=="]);
+    fails("let x = 1\nx == 2", &["isn't used"]);
+}
+
+#[test]
+fn more_type_mistakes() {
+    fails("fn f(a: int) -> int { return a }\nprint(f())", &["1 argument", "0"]);
+    fails("fn f() -> int { if true { return 1 } }", &["without returning"]);
+    fails("fn f() { return 1 }", &["doesn't return a value"]);
+    fails("fn f() -> int { return }", &["int"]);
+    fails("let x = print(1)", &["doesn't return a value"]);
+    fails("let xs = []", &["[int]"]);
+    fails("let xs = [1, \"a\"]", &["int", "text"]);
+    fails("let g = [[0; 2]; 2]", &["same list"]);
+    fails("break", &["loop"]);
+    fails("let a = 1\nlet a = 2", &["already"]);
+    fails("fn print() { }", &["already"]);
+    fails("fn f(a: int, a: int) { }", &["already"]);
+    fails("let x: number = 1", &["number", "int"]);
+    fails("let xs = [1]\nprint(xs == xs)", &["[int]"]);
+    fails("fn f() { print(total) }\nlet total = 1\nf()", &["total", "parameter"]);
+}
+
+#[test]
+fn syntax_mistakes() {
+    fails("print(1", &["`)`"]);
+    fails("let = 5", &["name"]);
+    fails("print(\"abc)", &["never closed"]);
+    fails("let x = 99999999999999999999", &["too big"]);
+    fails("let x = 1 let y = 2", &["new line"]);
+    fails("fn f() {\nprint(1)\n", &["`}`"]);
+    fails("print(\"{1 +}\")", &["app.tuk:1"]);
+    fails("let x = 5 $ 3", &["`$`"]);
+}
+
+#[test]
+fn absurd_nesting_is_an_error_not_a_crash() {
+    fails(&format!("print({}1{})", "(".repeat(50_000), ")".repeat(50_000)), &["nested too deeply"]);
+    fails(&format!("print({}1)", "-".repeat(50_000)), &["nested too deeply"]);
+    fails(&format!("print(1{})", " + 1".repeat(50_000)), &["too long"]);
+    fails(&"if true {\n".repeat(50_000), &["nested too deeply"]);
+    fails(&format!("let x: {}int = 1", "[".repeat(50_000)), &["nested too deeply"]);
+}
+
+#[test]
+fn windows_line_endings_comments_and_bom() {
+    prints("\u{feff}# a comment\r\nlet x = 1 # another\r\nprint(\r\n  x +\r\n  1\r\n)\r\n", "2");
+}
+
+// ---- the command itself
+
+#[test]
+fn check_reports_without_running() {
+    let o = tuktuk("check", "print(1)");
+    assert_eq!((o.out.contains("ok"), o.out.starts_with('1'), o.code), (true, false, 0));
+    assert_eq!(tuktuk("check", "print(x)").code, 1);
+}
+
+#[test]
+fn missing_files_and_bad_usage() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuktuk"));
+    cmd.args(["run", "no-such-file.tuk"]);
+    let o = finish(cmd);
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("no-such-file.tuk"));
+    assert_eq!(finish(Command::new(env!("CARGO_BIN_EXE_tuktuk"))).code, 2);
+}
+
+#[test]
+fn build_makes_one_exe_that_runs_alone() {
+    let dir = temp_dir();
+    let source = dir.join("hello.tuk");
+    std::fs::write(&source, "print(\"สวัสดี {1 + 1}\")\nlet z = 0\nprint(1 / z)").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuktuk"));
+    cmd.arg("build").arg(&source);
+    let built = finish(cmd);
+    assert_eq!((built.err.as_str(), built.code), ("", 0));
+    std::fs::remove_file(&source).unwrap();
+
+    let exe = dir.join(format!("hello{}", std::env::consts::EXE_SUFFIX));
+    let o = finish(Command::new(&exe));
+    assert_eq!((o.out.trim_end(), o.code), ("สวัสดี 2", 1));
+    assert!(o.err.contains("hello.tuk:3"), "{}", o.err);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- random programs, with Rust as the judge
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// A random expression over `a`, `b`, `c`, with the answer Rust gives for it (`None`: must stop with an error).
+fn expression(r: &mut Random, vars: &[i64; 3], depth: u32) -> (String, Option<i64>) {
+    if depth == 0 || r.below(6) == 0 {
+        return match r.below(5) {
+            0..=2 => {
+                let i = r.below(3) as usize;
+                (["a", "b", "c"][i].into(), Some(vars[i]))
+            }
+            3 => {
+                let n = r.below(20) as i64;
+                (n.to_string(), Some(n))
+            }
+            _ => {
+                let n = (r.below(1 << 62)) as i64;
+                (n.to_string(), Some(n))
+            }
+        };
+    }
+    if r.below(8) == 0 {
+        let (s, v) = expression(r, vars, depth - 1);
+        return (format!("(-{s})"), v.and_then(i64::checked_neg));
+    }
+    let (ls, l) = expression(r, vars, depth - 1);
+    let (rs, rv) = expression(r, vars, depth - 1);
+    let op = ["+", "-", "*", "/", "%"][r.below(5) as usize];
+    let both = l.zip(rv);
+    let value = both.and_then(|(l, r)| match op {
+        "+" => l.checked_add(r),
+        "-" => l.checked_sub(r),
+        "*" => l.checked_mul(r),
+        "/" => l.checked_div(r),
+        _ if r == 0 => None,
+        _ => Some(l.wrapping_rem(r)),
+    });
+    (format!("({ls} {op} {rs})"), value)
+}
+
+#[test]
+fn random_arithmetic_matches_rust() {
+    let mut r = Random(0x7a6b_7261);
+    let (mut source, mut calls, mut expected) = (String::new(), String::new(), String::new());
+    let (mut good, mut bad) = (0, 0);
+    while good < 400 || bad < 25 {
+        let vars = [r.below(40) as i64 - 20, r.below(1 << 40) as i64 - (1 << 39), [0, 1, -1, i64::MAX, i64::MIN, 7][r.below(6) as usize]];
+        let (text, value) = expression(&mut r, &vars, 4);
+        let function = format!("fn f{good}(a: int, b: int, c: int) -> int {{ return {text} }}\n");
+        // The lowest int can't be written directly.
+        let c = if vars[2] == i64::MIN { "-9223372036854775807 - 1".into() } else { vars[2].to_string() };
+        let call = format!("print(f{good}({}, {}, {c}))\n", vars[0], vars[1]);
+        match value {
+            Some(v) if good < 400 => {
+                source += &function;
+                calls += &call;
+                expected += &format!("{v}\n");
+                good += 1;
+            }
+            None if bad < 25 => {
+                fails(&(function + &call), &["app.tuk:1"]);
+                bad += 1;
+            }
+            _ => {}
+        }
+    }
+    prints(&(source + &calls), expected.trim_end());
+}

@@ -1,0 +1,19 @@
+let n = 600
+let a = [0.0; n * n]
+let b = [0.0; n * n]
+let c = [0.0; n * n]
+for i in 0..n * n {
+  a[i] = float(i % 10)
+  b[i] = float(i % 7)
+}
+for i in 0..n {
+  for k in 0..n {
+    let x = a[i * n + k]
+    for j in 0..n {
+      c[i * n + j] += x * b[k * n + j]
+    }
+  }
+}
+var sum = 0.0
+for x in c { sum += x }
+print(sum)

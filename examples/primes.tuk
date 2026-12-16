@@ -1,0 +1,18 @@
+# จำนวนเฉพาะ 10 ตัวแรก
+
+fn is_prime(n: int) -> bool {
+  var i = 2
+  while i * i <= n {
+    if n % i == 0 { return false }
+    i += 1
+  }
+  return n > 1
+}
+
+let found: [int] = []
+var n = 0
+while len(found) < 10 {
+  if is_prime(n) { push(found, n) }
+  n += 1
+}
+print(found)

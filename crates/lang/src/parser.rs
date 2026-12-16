@@ -1,0 +1,435 @@
+use crate::ast::*;
+use crate::error::Error;
+use crate::lexer::{Piece, Token, lex};
+
+/// Limits that keep hostile source from overflowing the compiler's own stack.
+const MAX_NESTING: u32 = 200;
+const MAX_CHAIN: u32 = 500;
+/// Cranelift stops at 65,535.
+const MAX_PARAMS: usize = 255;
+
+pub fn parse(source: &str) -> Result<Program, Error> {
+    let mut parser = Parser { source, tokens: lex(source, 0..source.len())?, at: 0, nesting: 0 };
+    let mut program = Program { functions: Vec::new(), main: Vec::new() };
+    loop {
+        parser.skip_empty_statements();
+        match parser.peek() {
+            Token::EndOfFile => return Ok(program),
+            Token::Key("fn") => program.functions.push(parser.function()?),
+            _ => program.main.push(parser.statement()?),
+        }
+        if *parser.peek() != Token::EndOfFile {
+            parser.end_of_statement()?;
+        }
+    }
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<(Token, Span)>,
+    at: usize,
+    nesting: u32,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.at].0
+    }
+
+    fn span(&self) -> Span {
+        self.tokens[self.at].1.clone()
+    }
+
+    fn previous_end(&self) -> usize {
+        self.tokens[self.at.saturating_sub(1)].1.end
+    }
+
+    /// The last token is always `EndOfFile`, and it is never passed.
+    fn advance(&mut self) -> Token {
+        // The only backtracking over tokens is over line breaks before an
+        // optional else. Keep those; take ownership of text instead of cloning it.
+        let token = &mut self.tokens[self.at].0;
+        match token {
+            Token::EndOfFile => Token::EndOfFile,
+            Token::EndOfLine => {
+                self.at += 1;
+                Token::EndOfLine
+            }
+            _ => {
+                self.at += 1;
+                std::mem::replace(token, Token::EndOfFile)
+            }
+        }
+    }
+
+    fn accept(&mut self, token: Token) -> bool {
+        let found = *self.peek() == token;
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect(&mut self, symbol: &'static str, why: &str) -> Result<(), Error> {
+        if self.accept(Token::Symbol(symbol)) {
+            return Ok(());
+        }
+        Err(self.unexpected(&format!("expected `{symbol}` {why}")))
+    }
+
+    fn unexpected(&self, message: &str) -> Error {
+        let found = match self.peek() {
+            Token::EndOfFile => "the code ends here".to_string(),
+            Token::EndOfLine => "the line ends here".to_string(),
+            _ => format!("found `{}`", &self.source[self.span()]),
+        };
+        Error::new("syntax", &self.span(), format!("{message}, but {found}"))
+    }
+
+    fn skip_lines(&mut self) {
+        while self.accept(Token::EndOfLine) {}
+    }
+
+    fn skip_empty_statements(&mut self) {
+        while self.accept(Token::EndOfLine) || self.accept(Token::Symbol(";")) {}
+    }
+
+    fn end_of_statement(&mut self) -> Result<(), Error> {
+        match self.peek() {
+            Token::EndOfLine | Token::Symbol(";") => Ok(()),
+            _ => Err(self.unexpected("expected a new line").hint("put one statement on each line, or use `;`")),
+        }
+    }
+
+    fn name(&mut self, what: &str) -> Result<(String, Span), Error> {
+        let span = self.span();
+        match self.peek() {
+            Token::Name => {
+                let name = self.source[span.clone()].to_owned();
+                self.advance();
+                Ok((name, span))
+            }
+            _ => Err(self.unexpected(&format!("expected a name for {what}"))),
+        }
+    }
+
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return Err(Error::new("too-complex", &self.span(), "this code is nested too deeply"));
+        }
+        let result = parse(self)?;
+        self.nesting -= 1;
+        Ok(result)
+    }
+
+    // ---- definitions and statements
+
+    fn function(&mut self) -> Result<Function, Error> {
+        self.advance();
+        let (name, span) = self.name("the function")?;
+        self.expect("(", "after the function name")?;
+        let mut params = Vec::new();
+        while *self.peek() != Token::Symbol(")") {
+            let (name, span) = self.name("the parameter")?;
+            if params.len() == MAX_PARAMS {
+                let message = format!("a function can't have more than {MAX_PARAMS} parameters");
+                return Err(Error::new("too-complex", &span, message).hint("pass many values in a list"));
+            }
+            self.expect(":", "and a type after the parameter name")?;
+            params.push(Param { name, span, ty: self.ty()? });
+            if !self.accept(Token::Symbol(",")) {
+                break;
+            }
+        }
+        self.expect(")", "after the parameters")?;
+        let returns = if self.accept(Token::Symbol("->")) { self.ty()? } else { Type::Nothing };
+        Ok(Function { name, span, params, returns, body: self.block()? })
+    }
+
+    fn ty(&mut self) -> Result<Type, Error> {
+        let span = self.span();
+        match self.advance() {
+            Token::Symbol("[") => {
+                let item = self.nested(Self::ty)?;
+                self.expect("]", "after the list's type")?;
+                Ok(Type::List(Box::new(item)))
+            }
+            Token::Name => {
+                let name = &self.source[span.clone()];
+                match name {
+                    "int" => Ok(Type::Int),
+                    "float" => Ok(Type::Float),
+                    "bool" => Ok(Type::Bool),
+                    "text" => Ok(Type::Text),
+                    _ => Err(Error::new("unknown-type", &span, format!("there is no type `{name}`"))
+                        .hint("the types are int, float, bool, text, and lists such as [int]")),
+                }
+            }
+            _ => Err(Error::new("syntax", &span, "expected a type").hint("for example int, text or [int]")),
+        }
+    }
+
+    fn block(&mut self) -> Result<Vec<Stmt>, Error> {
+        if *self.peek() == Token::Symbol("=") {
+            return Err(Error::new("assign-in-condition", &self.span(), "`=` changes a variable").hint("use `==` to compare"));
+        }
+        let open = self.span();
+        self.expect("{", "to start a block")?;
+        self.nested(|p| {
+            let mut body = Vec::new();
+            loop {
+                p.skip_empty_statements();
+                match p.peek() {
+                    Token::Symbol("}") => break,
+                    Token::EndOfFile => return Err(Error::new("block-not-closed", &open, "this `{` has no matching `}`")),
+                    _ => body.push(p.statement()?),
+                }
+                if !matches!(p.peek(), Token::Symbol("}") | Token::EndOfFile) {
+                    p.end_of_statement()?;
+                }
+            }
+            p.advance();
+            Ok(body)
+        })
+    }
+
+    fn statement(&mut self) -> Result<Stmt, Error> {
+        let start = self.span();
+        let Token::Key(key) = *self.peek() else { return self.simple_statement() };
+        let kind = match key {
+            "let" | "var" => {
+                self.advance();
+                let (name, span) = self.name("the variable")?;
+                let ty = if self.accept(Token::Symbol(":")) { Some(self.ty()?) } else { None };
+                self.expect("=", "and a value")?;
+                self.skip_lines();
+                let value = self.expr()?;
+                return Ok(Stmt { kind: StmtKind::Define { name, can_change: key == "var", ty, value }, span });
+            }
+            "if" => self.if_statement()?,
+            "while" => {
+                self.advance();
+                StmtKind::While { condition: self.expr()?, body: self.block()? }
+            }
+            "for" => {
+                self.advance();
+                let (name, span) = self.name("the loop variable")?;
+                if !self.accept(Token::Key("in")) {
+                    return Err(self.unexpected("expected `in`").hint("for example `for i in 0..10 { }`"));
+                }
+                let first = self.expr()?;
+                let kind = if self.accept(Token::Symbol("..")) {
+                    StmtKind::ForRange { name, from: first, to: self.expr()?, body: self.block()? }
+                } else {
+                    StmtKind::ForEach { name, list: first, body: self.block()? }
+                };
+                return Ok(Stmt { kind, span });
+            }
+            "return" => {
+                self.advance();
+                let empty = matches!(self.peek(), Token::EndOfLine | Token::EndOfFile | Token::Symbol("}" | ";"));
+                StmtKind::Return(if empty { None } else { Some(self.expr()?) })
+            }
+            "break" => {
+                self.advance();
+                StmtKind::Break
+            }
+            "continue" => {
+                self.advance();
+                StmtKind::Continue
+            }
+            "fn" => return Err(Error::new("function-in-block", &start, "functions can't be defined inside a block")),
+            _ => return self.simple_statement(),
+        };
+        Ok(Stmt { kind, span: start })
+    }
+
+    fn if_statement(&mut self) -> Result<StmtKind, Error> {
+        self.advance();
+        let condition = self.expr()?;
+        let then = self.block()?;
+        // `else` may start on the next line.
+        let after_block = self.at;
+        self.skip_lines();
+        let otherwise = if !self.accept(Token::Key("else")) {
+            self.at = after_block;
+            Vec::new()
+        } else if *self.peek() == Token::Key("if") {
+            let span = self.span();
+            vec![Stmt { kind: self.nested(Self::if_statement)?, span }]
+        } else {
+            self.block()?
+        };
+        Ok(StmtKind::If { condition, then, otherwise })
+    }
+
+    fn simple_statement(&mut self) -> Result<Stmt, Error> {
+        let in_parentheses = *self.peek() == Token::Symbol("(");
+        let target = self.expr()?;
+        let span = target.span.clone();
+        let op = match self.peek() {
+            Token::Symbol("=") => None,
+            Token::Symbol("+=") => Some(Op::Add),
+            Token::Symbol("-=") => Some(Op::Sub),
+            Token::Symbol("*=") => Some(Op::Mul),
+            Token::Symbol("/=") => Some(Op::Div),
+            _ => return Ok(Stmt { kind: StmtKind::Expr(target), span }),
+        };
+        match target.kind {
+            ExprKind::Name(_) if in_parentheses => {
+                let error = Error::new("bad-target", &span, "a variable is changed without parentheses around it");
+                return Err(error.hint("write `x = 5`, not `(x) = 5`"));
+            }
+            ExprKind::Name(_) | ExprKind::Index(..) => {}
+            _ => return Err(Error::new("bad-target", &span, "only a variable or a list item can be changed")),
+        }
+        self.advance();
+        self.skip_lines();
+        let value = self.expr()?;
+        Ok(Stmt { kind: StmtKind::Assign { target, op, value }, span })
+    }
+
+    // ---- expressions
+
+    fn expr(&mut self) -> Result<Expr, Error> {
+        self.nested(|p| p.binary(0))
+    }
+
+    /// Levels are those of `Op::level`; `not` sits at level 2, between `and` and the comparisons.
+    fn binary(&mut self, level: u8) -> Result<Expr, Error> {
+        let start = self.span().start;
+        if level == 2 {
+            if self.accept(Token::Key("not")) {
+                let inner = self.nested(|p| p.binary(2))?;
+                return Ok(Expr { kind: ExprKind::Not(Box::new(inner)), span: start..self.previous_end() });
+            }
+            return self.binary(3);
+        }
+        if level == 6 {
+            return self.unary();
+        }
+        let mut left = self.binary(level + 1)?;
+        let mut chain = 0;
+        while let Some(op) = self.operator(level) {
+            chain += 1;
+            if chain > MAX_CHAIN {
+                return Err(Error::new("too-complex", &self.span(), "this expression is too long").hint("split it with `let`"));
+            }
+            if chain > 1 && level == 3 {
+                return Err(Error::new("chained-comparison", &self.span(), "only two values can be compared at a time")
+                    .hint("join comparisons with `and`"));
+            }
+            self.advance();
+            self.skip_lines();
+            let right = self.binary(level + 1)?;
+            let kind = ExprKind::Binary(op, Box::new(left), Box::new(right));
+            left = Expr { kind, span: start..self.previous_end() };
+        }
+        Ok(left)
+    }
+
+    fn operator(&self, level: u8) -> Option<Op> {
+        let (Token::Symbol(text) | Token::Key(text)) = self.peek() else { return None };
+        Op::ALL.iter().find(|(symbol, op)| symbol == text && op.level() == level).map(|(_, op)| *op)
+    }
+
+    fn unary(&mut self) -> Result<Expr, Error> {
+        let start = self.span().start;
+        if self.accept(Token::Symbol("-")) {
+            let inner = self.nested(Self::unary)?;
+            return Ok(Expr { kind: ExprKind::Negate(Box::new(inner)), span: start..self.previous_end() });
+        }
+        let mut value = self.primary()?;
+        let mut chain = 0;
+        while self.accept(Token::Symbol("[")) {
+            chain += 1;
+            if chain > MAX_CHAIN {
+                return Err(Error::new("too-complex", &self.span(), "this expression is too long"));
+            }
+            let index = self.expr()?;
+            self.expect("]", "after the index")?;
+            let kind = ExprKind::Index(Box::new(value), Box::new(index));
+            value = Expr { kind, span: start..self.previous_end() };
+        }
+        Ok(value)
+    }
+
+    fn primary(&mut self) -> Result<Expr, Error> {
+        let start = self.span();
+        if matches!(self.peek(), Token::EndOfLine | Token::EndOfFile) {
+            return Err(self.unexpected("expected a value"));
+        }
+        let kind = match self.advance() {
+            Token::Int(n) => ExprKind::Int(n),
+            Token::Float(n) => ExprKind::Float(n),
+            Token::Key("true") => ExprKind::Bool(true),
+            Token::Key("false") => ExprKind::Bool(false),
+            Token::Text(pieces) => ExprKind::Text(self.text(pieces)?),
+            Token::Name if self.accept(Token::Symbol("(")) => {
+                ExprKind::Call(self.source[start.clone()].to_owned(), self.values(")", "after the arguments")?)
+            }
+            Token::Name => ExprKind::Name(self.source[start.clone()].to_owned()),
+            Token::Symbol("(") => {
+                let inner = self.expr()?;
+                self.expect(")", "to match the `(`")?;
+                return Ok(inner);
+            }
+            Token::Symbol("[") => self.list()?,
+            unexpected => {
+                self.at -= 1;
+                self.tokens[self.at].0 = unexpected;
+                return Err(self.unexpected("expected a value"));
+            }
+        };
+        Ok(Expr { kind, span: start.start..self.previous_end() })
+    }
+
+    fn list(&mut self) -> Result<ExprKind, Error> {
+        if self.accept(Token::Symbol("]")) {
+            return Ok(ExprKind::List(Vec::new()));
+        }
+        let first = self.expr()?;
+        if self.accept(Token::Symbol(";")) {
+            let count = self.expr()?;
+            self.expect("]", "after the count")?;
+            return Ok(ExprKind::Repeat(Box::new(first), Box::new(count)));
+        }
+        let mut items = vec![first];
+        if self.accept(Token::Symbol(",")) {
+            items.extend(self.values("]", "after the list")?);
+        } else {
+            self.expect("]", "after the list")?;
+        }
+        Ok(ExprKind::List(items))
+    }
+
+    /// Values separated by commas, up to and including `close`.
+    fn values(&mut self, close: &'static str, why: &str) -> Result<Vec<Expr>, Error> {
+        let mut values = Vec::new();
+        while *self.peek() != Token::Symbol(close) {
+            values.push(self.expr()?);
+            if !self.accept(Token::Symbol(",")) {
+                break;
+            }
+        }
+        self.expect(close, why)?;
+        Ok(values)
+    }
+
+    fn text(&self, pieces: Vec<Piece>) -> Result<Vec<TextPart>, Error> {
+        let part = |piece| match piece {
+            Piece::Plain(text) => Ok(TextPart::Plain(text)),
+            Piece::Code(range) => {
+                let tokens = lex(self.source, range)?;
+                let mut inner = Parser { source: self.source, tokens, at: 0, nesting: self.nesting };
+                let value = inner.expr()?;
+                match inner.peek() {
+                    Token::EndOfFile => Ok(TextPart::Value(value)),
+                    _ => Err(inner.unexpected("expected `}` after the value")),
+                }
+            }
+        };
+        pieces.into_iter().map(part).collect()
+    }
+}

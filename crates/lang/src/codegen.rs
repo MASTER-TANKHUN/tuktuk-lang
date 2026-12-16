@@ -1,0 +1,855 @@
+//! Typed tree to native code, through Cranelift.
+
+use crate::ast::{Op, Type};
+use crate::checker::{Builtin, TExpr, TFunction, TKind, TProgram, TStmt};
+use crate::runtime::{self, Failure};
+use cranelift::codegen::ir::{AliasRegion, AliasRegionData, BlockArg, MemFlagsData};
+use cranelift::codegen::inline::{Inline, InlineCommand};
+use cranelift::codegen::ir::{ExternalName, FuncRef, Function, Inst, Opcode};
+use cranelift::prelude::*;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use std::collections::HashMap;
+
+/// Native code, kept until this is dropped.
+pub struct Compiled {
+    /// `None` only while dropping.
+    module: Option<JITModule>,
+    main: extern "C" fn(),
+}
+
+impl Compiled {
+    pub fn run(&self) {
+        (self.main)();
+    }
+}
+
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            // SAFETY: `main` is the only way into this memory. It can't outlive `self`, and
+            // `run` borrows `self` until the program has ended.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+/// `lowest_stack` is the address below which a call counts as endless recursion.
+pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compiled {
+    let mut flags = settings::builder();
+    for (name, value) in
+        [("opt_level", "speed"), ("enable_probestack", "true"), ("probestack_strategy", "inline"), ("is_pic", "false")]
+    {
+        flags.set(name, value).expect("a setting Cranelift knows");
+    }
+    let isa = cranelift_native::builder().expect("a supported processor").finish(settings::Flags::new(flags));
+    let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
+
+    let i = types::I64;
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 13] = [
+        ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
+        ("print", runtime::print as *const u8, &[i, i], None),
+        ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
+        ("join", runtime::join as *const u8, &[i, i], Some(i)),
+        ("same_text", runtime::same_text as *const u8, &[i, i], Some(i)),
+        ("text_len", runtime::text_len as *const u8, &[i], Some(i)),
+        ("new_list", runtime::new_list::<i64> as *const u8, &[i, i, i], Some(i)),
+        ("new_bytes", runtime::new_list::<u8> as *const u8, &[i, i, i], Some(i)),
+        ("push", runtime::push::<i64> as *const u8, &[i, i, i], None),
+        ("push_byte", runtime::push::<u8> as *const u8, &[i, i, i], None),
+        ("update_row", runtime::update_row as *const u8, &[i, i, i, i, i, i, types::F64, i], Some(i)),
+        ("reset_buffer", runtime::reset_buffer as *const u8, &[i, i, i, i], Some(i)),
+        ("clock", runtime::clock as *const u8, &[], Some(types::F64)),
+    ];
+    for (name, address, _, _) in runtime {
+        jit.symbol(name, address);
+    }
+    if profile {
+        jit.symbol("profile_switch", crate::profile::switch as *const u8);
+    }
+    let mut module = JITModule::new(jit);
+
+    let mut runtime_ids = HashMap::new();
+    for (name, _, params, returns) in runtime {
+        let signature = signature(&module, params.iter().copied(), returns);
+        let id = module.declare_function(name, Linkage::Import, &signature).expect("declared once");
+        runtime_ids.insert(name, id);
+    }
+    if profile {
+        let sig = signature(&module, [i, i].into_iter(), None);
+        let id = module.declare_function("profile_switch", Linkage::Import, &sig).expect("declared once");
+        runtime_ids.insert("profile_switch", id);
+    }
+    let declare = |(index, function): (usize, &TFunction)| {
+        let params = function.locals[..function.params].iter().map(machine_type);
+        let returns = (function.returns != Type::Nothing).then(|| machine_type(&function.returns));
+        let signature = signature(&module, params, returns);
+        (format!("user{index}"), signature)
+    };
+    let signatures: Vec<_> = program.functions.iter().enumerate().map(declare).collect();
+    let declare = |(name, signature): &(String, Signature)| {
+        module.declare_function(name, Linkage::Local, signature).expect("declared once")
+    };
+    let function_ids: Vec<FuncId> = signatures.iter().map(declare).collect();
+
+    let mut context = module.make_context();
+    let mut builder_context = FunctionBuilderContext::new();
+    let definitions = program.functions.iter().zip(function_ids.iter().zip(signatures));
+    for (index, (function, (id, (_, signature)))) in definitions.enumerate() {
+        context.func.signature = signature;
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let mut region = |user_id, description| {
+            let data = AliasRegionData { user_id, description: std::borrow::Cow::Borrowed(description) };
+            builder.func.dfg.alias_regions.insert(data)
+        };
+        let (headers, items) = (region(1, "list header"), region(2, "list items"));
+        let mut generator = Generator {
+            vars: function.locals.iter().map(|ty| builder.declare_var(machine_type(ty))).collect(),
+            b: builder,
+            module: &mut module,
+            runtime: &runtime_ids,
+            functions: &function_ids,
+            profile_caller: profile.then_some(index),
+            loops: Vec::new(),
+            scratch: &function.scratch,
+            headers,
+            items,
+        };
+        generator.function(function, lowest_stack);
+        let config = generator.module.target_config();
+        generator.b.finalize(config);
+        // Only expand small, directly recursive bodies. Keep the entry checks, and
+        // never hold all CLIF bodies or walk the transitive call graph.
+        let f = &context.func;
+        if f.dfg.num_insts() <= 64 && f.dfg.ext_funcs.values().any(|callee| is_self(f, &callee.name, *id)) {
+            let body = f.clone();
+            let mut inliner = SelfInline { id: *id, body: &body, left: 6 };
+            for _ in 0..2 {
+                context.inline(&mut inliner).expect("all calls have checked signatures");
+            }
+        }
+        module.define_function(*id, &mut context).expect("the checker only lets valid programs through");
+        module.clear_context(&mut context);
+    }
+    module.finalize_definitions().expect("every function is defined");
+    let main = module.get_finalized_function(function_ids[program.main]);
+    // SAFETY: `main` was declared above with no parameters and no result, and `Compiled` keeps
+    // its memory as long as it can be called.
+    let main = unsafe { std::mem::transmute::<*const u8, extern "C" fn()>(main) };
+    Compiled { module: Some(module), main }
+}
+
+fn is_self(f: &Function, name: &ExternalName, id: FuncId) -> bool {
+    let ExternalName::User(key) = name else { return false };
+    let target = &f.params.user_named_funcs()[*key];
+    target.namespace == 0 && target.index == id.as_u32()
+}
+
+struct SelfInline<'a> {
+    id: FuncId,
+    body: &'a Function,
+    left: usize,
+}
+
+impl Inline for SelfInline<'_> {
+    fn inline(&mut self, caller: &Function, _: Inst, _: Opcode, callee: FuncRef, _: &[Value]) -> InlineCommand<'_> {
+        if self.left == 0 || !is_self(caller, &caller.dfg.ext_funcs[callee].name, self.id) {
+            return InlineCommand::KeepCall;
+        }
+        self.left -= 1;
+        InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(self.body), visit_callee: false }
+    }
+}
+
+fn signature(
+    module: &JITModule,
+    params: impl Iterator<Item = types::Type>,
+    returns: Option<types::Type>,
+) -> Signature {
+    let mut signature = module.make_signature();
+    signature.params.extend(params.map(AbiParam::new));
+    signature.returns.extend(returns.map(AbiParam::new));
+    signature
+}
+
+fn machine_type(ty: &Type) -> types::Type {
+    match ty {
+        Type::Float => types::F64,
+        Type::Bool => types::I8,
+        _ => types::I64,
+    }
+}
+
+struct Generator<'a> {
+    b: FunctionBuilder<'a>,
+    module: &'a mut JITModule,
+    runtime: &'a HashMap<&'static str, FuncId>,
+    functions: &'a [FuncId],
+    profile_caller: Option<usize>,
+    vars: Vec<Variable>,
+    scratch: &'a std::collections::HashSet<usize>,
+    /// Where `continue` and `break` go, innermost last.
+    loops: Vec<(Block, Block)>,
+    /// Writing an item never changes a list's header, so the optimizer may keep headers in
+    /// registers while a loop fills a list.
+    headers: AliasRegion,
+    items: AliasRegion,
+}
+
+impl Generator<'_> {
+    fn function(&mut self, function: &TFunction, lowest_stack: usize) {
+        let entry = self.b.create_block();
+        self.b.append_block_params_for_function_params(entry);
+        self.b.switch_to_block(entry);
+
+        let stack = self.b.ins().get_stack_pointer(types::I64);
+        let too_deep = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, stack, lowest_stack as i64);
+        self.fail_if(too_deep, Failure::Recursion, function.line, None);
+
+        for index in 0..function.params {
+            let value = self.b.block_params(entry)[index];
+            self.b.def_var(self.vars[index], value);
+        }
+        self.block(&function.body);
+        if function.returns == Type::Nothing {
+            self.b.ins().return_(&[]);
+        } else {
+            // The checker proved that every path has returned by now.
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+        }
+        self.b.seal_all_blocks();
+    }
+
+    // ---- statements
+
+    fn block(&mut self, body: &[TStmt]) {
+        for stmt in body {
+            self.statement(stmt);
+            // Nothing after these can run.
+            if matches!(stmt, TStmt::Return(_) | TStmt::Break | TStmt::Continue) {
+                return;
+            }
+        }
+    }
+
+    /// Code can't be added after a jump, so whatever follows goes to a block nothing reaches.
+    fn unreachable_from_here(&mut self) {
+        let block = self.b.create_block();
+        self.b.switch_to_block(block);
+    }
+
+    // Conditions consume control flow. Keep the value-producing path for stored bools.
+    fn br_cond(&mut self, cond: &TExpr, yes: Block, no: Block) {
+        match &cond.kind {
+            TKind::Binary(op @ (Op::And | Op::Or), left, right) => {
+                let more = self.b.create_block();
+                if *op == Op::And {
+                    self.br_cond(left, more, no);
+                } else {
+                    self.br_cond(left, yes, more);
+                }
+                self.b.switch_to_block(more);
+                self.br_cond(right, yes, no);
+            }
+            TKind::Not(inner) => self.br_cond(inner, no, yes),
+            _ => {
+                let value = self.expr(cond);
+                self.b.ins().brif(value, yes, &[], no, &[]);
+            }
+        }
+    }
+
+    // Only speculate integer operations with a range proof or one exact failure
+    // site. Everything else (especially calls, indexing and multi-line arithmetic)
+    // stays on the normal, lazy path with its original source locations.
+    fn select_assignment(&mut self, cond: &TExpr, yes: &[TStmt], no: &[TStmt]) -> bool {
+        let [TStmt::Set(dst, a)] = yes else { return false };
+        let local = |e: &TExpr| matches!(e.kind, TKind::Local(x) if x == *dst);
+        let leaf = |e: &TExpr| matches!(e.kind, TKind::Local(_) | TKind::Int(_));
+        if a.ty != Type::Int {
+            return false;
+        }
+        let dst_var = self.vars[*dst];
+        if no.is_empty()
+            && let TKind::Binary(cmp, lhs, limit) = &cond.kind
+            && local(lhs)
+            && let TKind::Int(k) = limit.kind
+            && let TKind::Binary(op, x, amount) = &a.kind
+            && local(x)
+            && let TKind::Int(d) = amount.kind
+        {
+            // x >= k and k >= 0 imply 0 <= x-k <= MAX.
+            // x < 0 and d >= 0 imply MIN <= x+d < MAX.
+            let delta = match (cmp, op) {
+                (Op::GreaterEqual, Op::Sub) if k == d && k >= 0 => -d,
+                (Op::Less, Op::Add) if k == 0 && d >= 0 => d,
+                _ => return false,
+            };
+            let flag = self.expr(cond);
+            let old = self.b.use_var(dst_var);
+            let new = self.b.ins().iadd_imm_s(old, delta);
+            let result = self.b.ins().select(flag, new, old);
+            self.b.def_var(dst_var, result);
+            return true;
+        }
+        let [TStmt::Set(other, b)] = no else { return false };
+        if dst != other {
+            return false;
+        }
+        if leaf(a) && leaf(b) {
+            let flag = self.expr(cond);
+            let (left, right) = (self.expr(a), self.expr(b));
+            let result = self.b.ins().select(flag, left, right);
+            self.b.def_var(dst_var, result);
+            return true;
+        }
+        // A parity test can select a signed half (even inputs only) or c*x+d.
+        // The check on x is independent of the multiply. Only the selected arm
+        // can fail. If MAX % c >= d >= 0, adding d after a valid product fits.
+        if let TKind::Binary(Op::Equal, rem, zero) = &cond.kind
+            && matches!(zero.kind, TKind::Int(0))
+            && let TKind::Binary(Op::Rem, n, two) = &rem.kind
+            && local(n) && matches!(two.kind, TKind::Int(2))
+            && let TKind::Binary(Op::Div, x, div) = &a.kind
+            && local(x) && matches!(div.kind, TKind::Int(2))
+            && let TKind::Binary(Op::Add, product, add) = &b.kind
+            && let TKind::Int(d) = add.kind
+            && let TKind::Binary(Op::Mul, factor, y) = &product.kind
+            && local(y)
+            && let TKind::Int(c) = factor.kind
+            && c > 1 && (0..=i64::MAX % c).contains(&d)
+        {
+            let x = self.b.use_var(dst_var);
+            let bit = self.b.ins().band_imm_u(x, 1);
+            let odd = self.b.ins().ireduce(types::I8, bit);
+            let lower = i64::MIN / c;
+            let width = i64::MAX / c - lower;
+            let shifted = self.b.ins().iadd_imm_s(x, -lower);
+            let outside = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, shifted, width);
+            let fail = self.b.ins().band(odd, outside);
+            self.fail_if(fail, Failure::TooBig, product.line, None);
+            let half = self.b.ins().sshr_imm_u(x, 1);
+            let mul = if matches!(c, 3 | 5 | 9) {
+                let shifted = self.b.ins().ishl_imm_u(x, i64::from((c - 1).trailing_zeros()));
+                self.b.ins().iadd(shifted, x)
+            } else {
+                self.b.ins().imul_imm_s(x, c)
+            };
+            let sum = self.b.ins().iadd_imm_s(mul, d);
+            let result = self.b.ins().select(odd, sum, half);
+            self.b.def_var(dst_var, result);
+            return true;
+        }
+        false
+    }
+
+    // Recognize only one flat update. No calls, writes to locals, or hidden
+    // effects can occur in the addresses. A failed proof takes the original
+    // checked loop, including its partial writes and first error location.
+    fn row_loop(&mut self, j: usize, from: Value, to: Value, body: &[TStmt]) -> Option<Block> {
+        let [TStmt::SetItem { list, index, op: Some(op @ (Op::Add | Op::Sub)), value, .. }] = body else {
+            return None;
+        };
+        let TKind::Local(dst) = list.kind else { return None };
+        let TKind::Binary(Op::Mul, factor, source) = &value.kind else { return None };
+        if value.ty != Type::Float || !matches!(factor.kind, TKind::Float(_) | TKind::Local(_)) {
+            return None;
+        }
+        let TKind::Index(array, subscript) = &source.kind else { return None };
+        let TKind::Local(src) = array.kind else { return None };
+        let a = row_base(index, j)?;
+        let b = row_base(subscript, j)?;
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        let a = self.row_offset(a, slow);
+        let b = self.row_offset(b, slow);
+        let dst = self.b.use_var(self.vars[dst]);
+        let src = self.b.use_var(self.vars[src]);
+        let factor = self.expr(factor);
+        let sub = self.int(i64::from(*op == Op::Sub));
+        let ok = self.call_runtime("update_row", &[dst, src, a, b, from, to, factor, sub]).expect("returns a flag");
+        self.b.ins().brif(ok, done, &[], slow, &[]);
+        self.b.switch_to_block(slow);
+        Some(done)
+    }
+
+    fn row_offset(&mut self, base: Option<&TExpr>, slow: Block) -> Value {
+        let Some(base) = base else { return self.int(0) };
+        if let TKind::Binary(Op::Mul, l, r) = &base.kind {
+            let (l, r) = (self.expr(l), self.expr(r));
+            let (offset, overflow) = self.b.ins().smul_overflow(l, r);
+            let next = self.b.create_block();
+            self.b.ins().brif(overflow, slow, &[], next, &[]);
+            self.b.switch_to_block(next);
+            offset
+        } else {
+            self.expr(base)
+        }
+    }
+
+    fn statement(&mut self, stmt: &TStmt) {
+        match stmt {
+            TStmt::Set(local, value) => {
+                let value = if let TKind::Repeat(item, count) = &value.kind && self.scratch.contains(local) {
+                    // Create the slot at compile time, but do every evaluation,
+                    // size check and fill at the original execution point.
+                    let slot = self.int(runtime::buffer_slot(item.ty == Type::Bool));
+                    let fill = self.bits(item);
+                    let count = self.expr(count);
+                    let line = self.int(value.line.into());
+                    self.call_runtime("reset_buffer", &[slot, count, fill, line]).expect("returns a list")
+                } else {
+                    self.expr(value)
+                };
+                self.b.def_var(self.vars[*local], value);
+            }
+            TStmt::SetItem { list, index, op, value, line } => {
+                let list = self.expr(list);
+                let index = self.expr(index);
+                let ty = &value.ty;
+                let value = self.expr(value);
+                // The value may have grown the list, so only look at the list now.
+                let address = self.item_address(list, index, ty, *line);
+                let value = match op {
+                    None => value,
+                    Some(op) => {
+                        let current = self.load_item(address, ty);
+                        self.binary(*op, ty, current, value, *line, None)
+                    }
+                };
+                let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                self.b.ins().store(flags, value, address, 0);
+            }
+            TStmt::Expr(expr) => {
+                self.call_or_value(expr);
+            }
+            TStmt::If(condition, then, otherwise) => {
+                if self.select_assignment(condition, then, otherwise) {
+                    return;
+                }
+                let [then_block, else_block, after] = [(); 3].map(|()| self.b.create_block());
+                self.br_cond(condition, then_block, else_block);
+                for (block, body) in [(then_block, then), (else_block, otherwise)] {
+                    self.b.switch_to_block(block);
+                    self.block(body);
+                    self.b.ins().jump(after, &[]);
+                }
+                self.b.switch_to_block(after);
+            }
+            TStmt::While(condition, body) => {
+                self.loop_with(|g, yes, no| g.br_cond(condition, yes, no), |_| {}, |_| {}, body);
+            }
+            TStmt::ForRange { local, from, to, body } => {
+                let from = self.expr(from);
+                let to = self.expr(to);
+                let done = self.row_loop(*local, from, to, body);
+                let var = self.vars[*local];
+                self.b.def_var(var, from);
+                self.loop_with(
+                    |g, yes, no| {
+                        let i = g.b.use_var(var);
+                        let cond = g.b.ins().icmp(IntCC::SignedLessThan, i, to);
+                        g.b.ins().brif(cond, yes, &[], no, &[]);
+                    },
+                    |_| {},
+                    // This can't overflow: the variable was below `to` a moment ago.
+                    |g| g.add_one(var),
+                    body,
+                );
+                if let Some(done) = done {
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(done);
+                }
+            }
+            TStmt::ForEach { local, list, body } => {
+                let ty = &self.item_type(list);
+                let list = self.expr(list);
+                // Read once: a body that grows the list would otherwise never reach its end.
+                // Lists never shrink, so every index below `len` stays valid.
+                let len = self.header(list, runtime::LEN);
+                let index = self.b.declare_var(types::I64);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.def_var(index, zero);
+                let item = self.vars[*local];
+                self.loop_with(
+                    |g, yes, no| {
+                        let i = g.b.use_var(index);
+                        let cond = g.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                        g.b.ins().brif(cond, yes, &[], no, &[]);
+                    },
+                    |g| {
+                        let i = g.b.use_var(index);
+                        let address = g.unchecked_address(list, i, ty);
+                        let value = g.load_item(address, ty);
+                        g.b.def_var(item, value);
+                    },
+                    |g| g.add_one(index),
+                    body,
+                );
+            }
+            TStmt::Return(value) => {
+                match value {
+                    Some(value) => {
+                        let value = self.expr(value);
+                        self.b.ins().return_(&[value]);
+                    }
+                    None => {
+                        self.b.ins().return_(&[]);
+                    }
+                }
+                self.unreachable_from_here();
+            }
+            TStmt::Break | TStmt::Continue => {
+                let (next, after) = *self.loops.last().expect("the checker requires a loop");
+                self.b.ins().jump(if matches!(stmt, TStmt::Break) { after } else { next }, &[]);
+                self.unreachable_from_here();
+            }
+        }
+    }
+
+    /// Every loop: `condition`, then `before`, the body, `step`, and around again. The
+    /// condition is written twice, before the loop and at its end, which saves one jump each
+    /// time around.
+    fn loop_with(
+        &mut self,
+        condition: impl Fn(&mut Self, Block, Block),
+        before: impl Fn(&mut Self),
+        step: impl Fn(&mut Self),
+        body: &[TStmt],
+    ) {
+        let [start, next, after] = [(); 3].map(|()| self.b.create_block());
+        condition(self, start, after);
+
+        self.b.switch_to_block(start);
+        before(self);
+        self.loops.push((next, after));
+        self.block(body);
+        self.loops.pop();
+        self.b.ins().jump(next, &[]);
+
+        self.b.switch_to_block(next);
+        step(self);
+        condition(self, start, after);
+        self.b.switch_to_block(after);
+    }
+
+    fn add_one(&mut self, var: Variable) {
+        let value = self.b.use_var(var);
+        let next = self.b.ins().iadd_imm_s(value, 1);
+        self.b.def_var(var, next);
+    }
+
+    // ---- calls and errors
+
+    fn profile_switch(&mut self, index: usize, entering: bool) {
+        let next = self.int(index as i64);
+        let flag = self.int(i64::from(entering));
+        self.call_runtime("profile_switch", &[next, flag]);
+    }
+
+    fn call_runtime(&mut self, name: &str, args: &[Value]) -> Option<Value> {
+        self.call(self.runtime[name], args)
+    }
+
+    fn call(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
+        let function = self.module.declare_func_in_func(id, self.b.func);
+        let call = self.b.ins().call(function, args);
+        self.b.inst_results(call).first().copied()
+    }
+
+    /// Stops the program when `condition` is true. `details` go into the message.
+    fn fail_if(&mut self, condition: Value, failure: Failure, line: u32, details: Option<(Value, Value)>) {
+        let [bad, good] = [(); 2].map(|()| self.b.create_block());
+        self.b.ins().brif(condition, bad, &[], good, &[]);
+        self.b.set_cold_block(bad);
+        self.b.switch_to_block(bad);
+        let failure = self.int(failure as i64);
+        let line = self.int(line.into());
+        let zero = self.int(0);
+        let (a, b) = details.unwrap_or((zero, zero));
+        self.call_runtime("fail", &[failure, line, a, b]);
+        self.b.ins().trap(TrapCode::unwrap_user(1));
+        self.b.switch_to_block(good);
+    }
+
+    // ---- lists
+
+    fn item_type(&self, list: &TExpr) -> Type {
+        match &list.ty {
+            Type::List(item) => (**item).clone(),
+            _ => unreachable!("the checker requires a list"),
+        }
+    }
+
+    fn header(&mut self, list: Value, field: i32) -> Value {
+        let flags = MemFlagsData::trusted().with_alias_region(Some(self.headers));
+        self.b.ins().load(types::I64, flags, list, field)
+    }
+
+    fn unchecked_address(&mut self, list: Value, index: Value, ty: &Type) -> Value {
+        let items = self.header(list, runtime::ITEMS);
+        let offset = if *ty == Type::Bool { index } else { self.b.ins().ishl_imm_u(index, 3) };
+        self.b.ins().iadd(items, offset)
+    }
+
+    fn item_address(&mut self, list: Value, index: Value, ty: &Type, line: u32) -> Value {
+        let len = self.header(list, runtime::LEN);
+        // Read as unsigned, a negative index is huge, so one comparison covers both ends.
+        let outside = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+        self.fail_if(outside, Failure::Index, line, Some((index, len)));
+        self.unchecked_address(list, index, ty)
+    }
+
+    fn load_item(&mut self, address: Value, ty: &Type) -> Value {
+        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+        self.b.ins().load(machine_type(ty), flags, address, 0)
+    }
+
+    fn pack(&mut self, value: Value, ty: &Type) -> Value {
+        match ty {
+            Type::Float => self.b.ins().bitcast(types::I64, MemFlagsData::new(), value),
+            Type::Bool => self.b.ins().uextend(types::I64, value),
+            _ => value,
+        }
+    }
+
+    fn bits(&mut self, expr: &TExpr) -> Value {
+        let value = self.expr(expr);
+        self.pack(value, &expr.ty)
+    }
+
+    // ---- expressions
+
+    fn int(&mut self, n: i64) -> Value {
+        self.b.ins().iconst(types::I64, n)
+    }
+
+    fn expr(&mut self, expr: &TExpr) -> Value {
+        self.call_or_value(expr).expect("the checker requires a value")
+    }
+
+    /// `None` only for a call that returns nothing.
+    fn call_or_value(&mut self, expr: &TExpr) -> Option<Value> {
+        Some(match &expr.kind {
+            TKind::Int(n) => self.int(*n),
+            TKind::Float(n) => self.b.ins().f64const(*n),
+            TKind::Bool(b) => self.b.ins().iconst(types::I8, i64::from(*b)),
+            TKind::Text(text) => self.int(runtime::new_text(text.clone())),
+            TKind::Local(local) => self.b.use_var(self.vars[*local]),
+            TKind::Negate(inner) => {
+                let value = self.expr(inner);
+                if inner.ty == Type::Float {
+                    self.b.ins().fneg(value)
+                } else {
+                    let zero = self.int(0);
+                    let (result, overflow) = self.b.ins().ssub_overflow(zero, value);
+                    self.fail_if(overflow, Failure::TooBig, expr.line, None);
+                    result
+                }
+            }
+            TKind::Not(inner) => {
+                let value = self.expr(inner);
+                self.b.ins().bxor_imm_u(value, 1)
+            }
+            TKind::Binary(op @ (Op::And | Op::Or), left, right) => {
+                let left = self.expr(left);
+                let [more, done] = [(); 2].map(|()| self.b.create_block());
+                let result = self.b.append_block_param(done, types::I8);
+                let decided = [BlockArg::Value(left)];
+                match op {
+                    Op::And => self.b.ins().brif(left, more, &[], done, &decided),
+                    _ => self.b.ins().brif(left, done, &decided, more, &[]),
+                };
+                self.b.switch_to_block(more);
+                let right = self.expr(right);
+                self.b.ins().jump(done, &[BlockArg::Value(right)]);
+                self.b.switch_to_block(done);
+                result
+            }
+            TKind::Binary(op, left, right) => {
+                let constant = match right.kind {
+                    TKind::Int(n) => Some(n),
+                    _ => None,
+                };
+                let ty = &left.ty;
+                let left = self.expr(left);
+                let right = self.expr(right);
+                self.binary(*op, ty, left, right, expr.line, constant)
+            }
+            TKind::Call(index, args) => {
+                let args: Vec<Value> = args.iter().map(|arg| self.expr(arg)).collect();
+                // Arguments belong to the caller. Restore it even for void and recursive calls.
+                if let Some(caller) = self.profile_caller {
+                    self.profile_switch(*index, true);
+                    let result = self.call(self.functions[*index], &args);
+                    self.profile_switch(caller, false);
+                    return result;
+                }
+                return self.call(self.functions[*index], &args);
+            }
+            TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
+            TKind::Index(list, index) => {
+                let list = self.expr(list);
+                let index = self.expr(index);
+                let address = self.item_address(list, index, &expr.ty, expr.line);
+                self.load_item(address, &expr.ty)
+            }
+            TKind::List(values) => {
+                let (len, zero, line) = (self.int(values.len() as i64), self.int(0), self.int(expr.line.into()));
+                // The items run first: they may be calls that take a while or stop the program.
+                let values: Vec<Value> = values.iter().map(|value| self.expr(value)).collect();
+                let bytes = self.item_type(expr) == Type::Bool;
+                let list = self.call_runtime(if bytes { "new_bytes" } else { "new_list" }, &[len, zero, line])?;
+                if !values.is_empty() {
+                    let items = self.header(list, runtime::ITEMS);
+                    for (i, value) in values.into_iter().enumerate() {
+                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                        self.b.ins().store(flags, value, items, i as i32 * if bytes { 1 } else { 8 });
+                    }
+                }
+                list
+            }
+            TKind::Repeat(value, count) => {
+                let ctor = if value.ty == Type::Bool { "new_bytes" } else { "new_list" };
+                let value = self.bits(value);
+                let count = self.expr(count);
+                let line = self.int(expr.line.into());
+                return self.call_runtime(ctor, &[count, value, line]);
+            }
+        })
+    }
+
+    fn builtin(&mut self, builtin: Builtin, args: &[TExpr], line: u32) -> Option<Value> {
+        match builtin {
+            Builtin::Print | Builtin::Str => {
+                let value = self.bits(&args[0]);
+                let tag = self.int(runtime::tag_of(&args[0].ty));
+                self.call_runtime(if builtin == Builtin::Print { "print" } else { "to_text" }, &[value, tag])
+            }
+            Builtin::Len => {
+                let value = self.expr(&args[0]);
+                if args[0].ty == Type::Text {
+                    self.call_runtime("text_len", &[value])
+                } else {
+                    Some(self.header(value, runtime::LEN))
+                }
+            }
+            Builtin::Push => {
+                let list = self.expr(&args[0]);
+                let value = self.bits(&args[1]);
+                let line = self.int(line.into());
+                let push = if args[1].ty == Type::Bool { "push_byte" } else { "push" };
+                self.call_runtime(push, &[list, value, line])
+            }
+            Builtin::Int => {
+                let value = self.expr(&args[0]);
+                // These comparisons are also true for NaN.
+                let limit = self.b.ins().f64const(-(i64::MIN as f64));
+                let high = self.b.ins().fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, value, limit);
+                let limit = self.b.ins().f64const(i64::MIN as f64);
+                let low = self.b.ins().fcmp(FloatCC::UnorderedOrLessThan, value, limit);
+                let outside = self.b.ins().bor(high, low);
+                let bits = self.pack(value, &Type::Float);
+                self.fail_if(outside, Failure::FloatToInt, line, Some((bits, bits)));
+                Some(self.b.ins().fcvt_to_sint_sat(types::I64, value))
+            }
+            Builtin::Float => {
+                let value = self.expr(&args[0]);
+                Some(self.b.ins().fcvt_from_sint(types::F64, value))
+            }
+            Builtin::Sqrt => {
+                let value = self.expr(&args[0]);
+                Some(self.b.ins().sqrt(value))
+            }
+            Builtin::Clock => self.call_runtime("clock", &[]),
+        }
+    }
+
+    /// Both sides have type `ty`. `constant` is the right side when it is a literal int.
+    fn binary(&mut self, op: Op, ty: &Type, l: Value, r: Value, line: u32, constant: Option<i64>) -> Value {
+        if op.level() == 3 {
+            return self.compare(op, ty, l, r);
+        }
+        match ty {
+            Type::Text => self.call_runtime("join", &[l, r]).expect("`join` returns text"),
+            Type::Float => match op {
+                Op::Add => self.b.ins().fadd(l, r),
+                Op::Sub => self.b.ins().fsub(l, r),
+                Op::Mul => self.b.ins().fmul(l, r),
+                _ => self.b.ins().fdiv(l, r),
+            },
+            _ if matches!(op, Op::Div | Op::Rem) => {
+                // A literal other than 0 and -1 can't fail.
+                if !constant.is_some_and(|n| n != 0 && n != -1) {
+                    let zero = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
+                    self.fail_if(zero, Failure::DivideByZero, line, None);
+                    if op == Op::Div {
+                        let lowest = self.b.ins().icmp_imm_s(IntCC::Equal, l, i64::MIN);
+                        let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, r, -1);
+                        let overflow = self.b.ins().band(lowest, minus_one);
+                        self.fail_if(overflow, Failure::TooBig, line, None);
+                    }
+                }
+                if op == Op::Div { self.b.ins().sdiv(l, r) } else { self.b.ins().srem(l, r) }
+            }
+            _ => {
+                let (result, overflow) = match op {
+                    Op::Add => self.b.ins().sadd_overflow(l, r),
+                    Op::Sub => self.b.ins().ssub_overflow(l, r),
+                    _ => self.b.ins().smul_overflow(l, r),
+                };
+                self.fail_if(overflow, Failure::TooBig, line, None);
+                result
+            }
+        }
+    }
+
+    fn compare(&mut self, op: Op, ty: &Type, l: Value, r: Value) -> Value {
+        match ty {
+            Type::Float => {
+                let condition = match op {
+                    Op::Equal => FloatCC::Equal,
+                    Op::NotEqual => FloatCC::NotEqual,
+                    Op::Less => FloatCC::LessThan,
+                    Op::LessEqual => FloatCC::LessThanOrEqual,
+                    Op::Greater => FloatCC::GreaterThan,
+                    _ => FloatCC::GreaterThanOrEqual,
+                };
+                self.b.ins().fcmp(condition, l, r)
+            }
+            Type::Text => {
+                let same = self.call_runtime("same_text", &[l, r]).expect("`same_text` returns 0 or 1");
+                let condition = if op == Op::Equal { IntCC::NotEqual } else { IntCC::Equal };
+                self.b.ins().icmp_imm_s(condition, same, 0)
+            }
+            _ => {
+                let condition = match op {
+                    Op::Equal => IntCC::Equal,
+                    Op::NotEqual => IntCC::NotEqual,
+                    Op::Less => IntCC::SignedLessThan,
+                    Op::LessEqual => IntCC::SignedLessThanOrEqual,
+                    Op::Greater => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                self.b.ins().icmp(condition, l, r)
+            }
+        }
+    }
+}
+
+// None as the inner value represents a zero offset. The induction variable
+// cannot appear in a hoisted operand, even under another multiplication.
+fn row_base(index: &TExpr, j: usize) -> Option<Option<&TExpr>> {
+    let is_index = |v: &TExpr| matches!(v.kind, TKind::Local(x) if x == j);
+    let fixed = |v: &TExpr| matches!(v.kind, TKind::Int(_)) || matches!(v.kind, TKind::Local(x) if x != j);
+    if is_index(index) {
+        return Some(None);
+    }
+    let TKind::Binary(Op::Add, a, b) = &index.kind else { return None };
+    let base = if is_index(a) { b } else if is_index(b) { a } else { return None };
+    match &base.kind {
+        TKind::Binary(Op::Mul, x, y) if fixed(x) && fixed(y) => Some(Some(base)),
+        _ if fixed(base) => Some(Some(base)),
+        _ => None,
+    }
+}

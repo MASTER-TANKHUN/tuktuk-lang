@@ -1,0 +1,8 @@
+var total = 0
+
+for i in 0..10 {
+  print("hello {i}")
+  total += i
+}
+
+print(total)

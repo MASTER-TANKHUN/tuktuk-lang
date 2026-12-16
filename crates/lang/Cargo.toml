@@ -1,0 +1,12 @@
+[package]
+name = "tuktuk-lang"
+description = "The Tuktuk language: lexer, parser, type checker and native code generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"

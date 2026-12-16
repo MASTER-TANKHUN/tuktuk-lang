@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Tuktuk Logo Mark</title>
+  <desc>Precision geometric front-view Bangkok tuk-tuk emblem for the Tuktuk programming language constructed on a 64x64 grid with uniform 2-unit clearances, C1-continuous tangent curves, concentric fender arch, triple lamps, and three-wheel stance.</desc>
+  <g id="tuk-mark">
+    <g id="tuk-mark-canopy" fill="#FFC21A">
+      <path d="M8.6 18.8C6.8 19.2 5.6 17.6 6.4 16C10.2 10 20 7.5 32 7.5C44 7.5 53.8 10 57.6 16C58.4 17.6 57.2 19.2 55.4 18.8C46.5 16.8 17.5 16.8 8.6 18.8Z"/>
+    </g>
+    <g id="tuk-mark-body">
+      <path fill="#1238B8" fill-rule="evenodd" d="M14.4 20.0C23.5 19.2 40.5 19.2 49.6 20.0C50.9 20.1 51.8 21.0 52.0 22.3L53.21 31.35A5.00 5.00 0 0 1 56.62 38.12L52.29 48.53A4.00 4.00 0 0 1 48.60 51.00H40.65A8.65 8.65 0 0 0 23.35 51.00H15.40A4.00 4.00 0 0 1 11.71 48.53L7.38 38.12A5.00 5.00 0 0 1 10.79 31.35L12.0 22.3C12.2 21.0 13.1 20.1 14.4 20.0ZM18.4 22.6H45.6C46.8 22.6 47.7 23.4 47.9 24.5L48.6 28.2C48.8 29.4 47.9 30.2 46.7 30.2H17.3C16.1 30.2 15.2 29.4 15.4 28.2L16.1 24.5C16.3 23.4 17.2 22.6 18.4 22.6Z"/>
+      <path id="tuk-mark-fender" fill="#FFC21A" d="M23.20 51.00A8.80 8.80 0 0 1 40.80 51.00H38.60A6.60 6.60 0 0 0 25.40 51.00Z"/>
+    </g>
+    <g id="tuk-mark-lights">
+      <circle id="tuk-mark-headlight" cx="32" cy="36.2" r="4" fill="#FFC21A"/>
+      <circle id="tuk-mark-signal-l" cx="12" cy="36.2" r="2.5" fill="#E4312B"/>
+      <circle id="tuk-mark-signal-r" cx="52" cy="36.2" r="2.5" fill="#E4312B"/>
+    </g>
+    <g id="tuk-mark-wheels" fill="#1238B8">
+      <path id="tuk-mark-wheel-front" d="M27.40 51.00A4.60 4.60 0 0 1 36.60 51.00V56.8C36.60 58.4 35.30 59.5 33.80 59.5H30.20C28.70 59.5 27.40 58.4 27.40 56.8Z"/>
+      <path id="tuk-mark-wheel-rear-l" d="M14.40 53.00H18.60A2.40 2.40 0 0 1 21.00 55.40V56.60A2.40 2.40 0 0 1 18.60 59.00H14.40A2.40 2.40 0 0 1 12.00 56.60V55.40A2.40 2.40 0 0 1 14.40 53.00Z"/>
+      <path id="tuk-mark-wheel-rear-r" d="M45.40 53.00H49.60A2.40 2.40 0 0 1 52.00 55.40V56.60A2.40 2.40 0 0 1 49.60 59.00H45.40A2.40 2.40 0 0 1 43.00 56.60V55.40A2.40 2.40 0 0 1 45.40 53.00Z"/>
+    </g>
+  </g>
+</svg>

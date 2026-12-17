@@ -46,10 +46,11 @@ pub enum Failure {
     Recursion,
     FloatToInt,
     Step,
+    PopEmpty,
 }
 
 impl Failure {
-    const ALL: [Failure; 7] = [
+    const ALL: [Failure; 8] = [
         Failure::DivideByZero,
         Failure::TooBig,
         Failure::Index,
@@ -57,6 +58,7 @@ impl Failure {
         Failure::Recursion,
         Failure::FloatToInt,
         Failure::Step,
+        Failure::PopEmpty,
     ];
 }
 
@@ -77,6 +79,7 @@ pub extern "C" fn fail(failure: i64, line: i64, a: i64, b: i64) {
             value => format!("the float {value:?} is too big for an int"),
         }),
         Failure::Step => ("bad-step", format!("a loop can't go in steps of {a}")),
+        Failure::PopEmpty => ("pop-empty", "there is no item left to take out of this list".to_string()),
     };
     let help = match Failure::ALL[failure as usize] {
         Failure::Index if b == 0 => "the list is empty, so check `len(...)` before reading an item".to_string(),
@@ -257,7 +260,7 @@ pub extern "C" fn text_len(a: i64) -> i64 {
 
 // ---- lists
 
-/// Compiled code reads `items` and `len` directly, at `ITEMS` and `LEN`.
+/// Compiled code uses these fields directly, at `ITEMS`, `LEN` and `CAPACITY`.
 #[repr(C)]
 struct List<T> {
     items: *mut T,
@@ -267,10 +270,12 @@ struct List<T> {
 
 pub const ITEMS: i32 = std::mem::offset_of!(List<i64>, items) as i32;
 pub const LEN: i32 = std::mem::offset_of!(List<i64>, len) as i32;
+pub const CAPACITY: i32 = std::mem::offset_of!(List<i64>, capacity) as i32;
 
-// The JIT reads only these two fields, for both element widths.
+// The same places for both element widths.
 const _: () = assert!(ITEMS == std::mem::offset_of!(List<u8>, items) as i32);
 const _: () = assert!(LEN == std::mem::offset_of!(List<u8>, len) as i32);
+const _: () = assert!(CAPACITY == std::mem::offset_of!(List<u8>, capacity) as i32);
 
 impl<T> List<T> {
     fn store(&mut self, items: Vec<T>) {

@@ -188,7 +188,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "not-a-list",
         tip: "this place needs a list such as [1, 2, 3]",
-        why: "Only lists can be indexed with `[ ]`, extended with `push`, or used in `for x in ...`. To repeat a number of times, use a range: `for i in 0..10`.",
+        why: "Only lists can be indexed with `[ ]`, changed with `push`, `pop` and `swap`, or used in `for x in ...`. To repeat a number of times, use a range: `for i in 0..10`.",
         wrong: "for i in 10 { print(i) }",
         right: "for i in 0..10 { print(i) }",
     },
@@ -284,6 +284,13 @@ pub const TOPICS: &[Topic] = &[
         why: "The first item has index 0, so the last one has index `len(list) - 1`. Negative indexes don't count from the end.",
         wrong: "let items = [10, 20, 30]\nprint(items[3])",
         right: "let items = [10, 20, 30]\nprint(items[len(items) - 1])",
+    },
+    Topic {
+        name: "pop-empty",
+        tip: "check `len(...) > 0` first",
+        why: "`pop` takes the last item out of a list and gives it back, so the list needs at least one.",
+        wrong: "let items = [1]\nprint(pop(items))\nprint(pop(items))",
+        right: "let items = [1]\nwhile len(items) > 0 { print(pop(items)) }",
     },
     Topic {
         name: "bad-list-size",

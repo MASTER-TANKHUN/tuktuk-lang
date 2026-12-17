@@ -92,6 +92,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     };
     let function_ids: Vec<FuncId> = signatures.iter().map(declare).collect();
 
+    let pops = program.functions.iter().any(|function| function.pops);
     let mut context = module.make_context();
     let mut builder_context = FunctionBuilderContext::new();
     let definitions = program.functions.iter().zip(function_ids.iter().zip(signatures));
@@ -112,6 +113,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             profile_caller: profile.then_some(index),
             loops: Vec::new(),
             scratch: &function.scratch,
+            pops,
             headers,
             items,
         };
@@ -188,6 +190,8 @@ struct Generator<'a> {
     profile_caller: Option<usize>,
     vars: Vec<Variable>,
     scratch: &'a std::collections::HashSet<usize>,
+    /// Some function in the program calls `pop`.
+    pops: bool,
     /// Where `continue` and `break` go, innermost last.
     loops: Vec<(Block, Block)>,
     /// Writing an item never changes a list's header, so the optimizer may keep headers in
@@ -515,12 +519,13 @@ impl Generator<'_> {
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
             }
-            TStmt::ForEach { local, list, body } => {
+            TStmt::ForEach { local, list, may_pop, body } => {
                 let ty = &self.item_type(list);
                 let list = self.expr(list);
                 // Read once: a body that grows the list would otherwise never reach its end.
-                // Lists never shrink, so every index below `len` stays valid.
                 let len = self.header(list, runtime::LEN);
+                // Only `pop` makes a list shorter, and then the items it took aren't there to visit.
+                let shrinks = self.pops && *may_pop;
                 let index = self.b.declare_var(types::I64);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.b.def_var(index, zero);
@@ -528,7 +533,12 @@ impl Generator<'_> {
                 self.loop_with(
                     |g, yes, no| {
                         let i = g.b.use_var(index);
-                        let cond = g.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                        let mut cond = g.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                        if shrinks {
+                            let len = g.header(list, runtime::LEN);
+                            let there = g.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                            cond = g.b.ins().band(cond, there);
+                        }
                         g.b.ins().brif(cond, yes, &[], no, &[]);
                     },
                     |g| {
@@ -638,6 +648,11 @@ impl Generator<'_> {
     fn header(&mut self, list: Value, field: i32) -> Value {
         let flags = MemFlagsData::trusted().with_alias_region(Some(self.headers));
         self.b.ins().load(types::I64, flags, list, field)
+    }
+
+    fn set_len(&mut self, list: Value, len: Value) {
+        let flags = MemFlagsData::trusted().with_alias_region(Some(self.headers));
+        self.b.ins().store(flags, len, list, runtime::LEN);
     }
 
     fn unchecked_address(&mut self, list: Value, index: Value, ty: &Type) -> Value {
@@ -805,10 +820,73 @@ impl Generator<'_> {
             }
             Builtin::Push => {
                 let list = self.expr(&args[0]);
-                let value = self.bits(&args[1]);
+                let ty = &args[1].ty;
+                let value = self.expr(&args[1]);
+                // Write it here while there is room. Only a full list needs the runtime.
+                let [room, full, done] = [(); 3].map(|()| self.b.create_block());
+                let len = self.header(list, runtime::LEN);
+                let capacity = self.header(list, runtime::CAPACITY);
+                let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, len, capacity);
+                self.b.ins().brif(fits, room, &[], full, &[]);
+                self.b.set_cold_block(full);
+                self.b.switch_to_block(room);
+                let address = self.unchecked_address(list, len, ty);
+                let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                self.b.ins().store(flags, value, address, 0);
+                let longer = self.b.ins().iadd_imm_s(len, 1);
+                self.set_len(list, longer);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(full);
+                let bits = self.pack(value, ty);
                 let line = self.int(line.into());
-                let push = if args[1].ty == Type::Bool { "push_byte" } else { "push" };
-                self.call_runtime(push, &[list, value, line])
+                self.call_runtime(if *ty == Type::Bool { "push_byte" } else { "push" }, &[list, bits, line]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+                None
+            }
+            Builtin::Pop => {
+                let ty = self.item_type(&args[0]);
+                let list = self.expr(&args[0]);
+                let len = self.header(list, runtime::LEN);
+                let empty = self.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
+                self.fail_if(empty, Failure::PopEmpty, line, None);
+                let last = self.b.ins().iadd_imm_s(len, -1);
+                self.set_len(list, last);
+                let address = self.unchecked_address(list, last, &ty);
+                Some(self.load_item(address, &ty))
+            }
+            Builtin::Swap => {
+                let ty = self.item_type(&args[0]);
+                let list = self.expr(&args[0]);
+                let [i, j] = [&args[1], &args[2]].map(|index| self.expr(index));
+                let [i, j] = [i, j].map(|index| self.item_address(list, index, &ty, line));
+                let [a, b] = [i, j].map(|address| self.load_item(address, &ty));
+                let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                self.b.ins().store(flags, b, i, 0);
+                self.b.ins().store(flags, a, j, 0);
+                None
+            }
+            Builtin::Min | Builtin::Max => {
+                let [a, b] = [&args[0], &args[1]].map(|arg| self.expr(arg));
+                let lower = builtin == Builtin::Min;
+                Some(if args[0].ty == Type::Float {
+                    if lower { self.b.ins().fmin(a, b) } else { self.b.ins().fmax(a, b) }
+                } else {
+                    let first = self.compare(if lower { Op::Less } else { Op::Greater }, &Type::Int, a, b);
+                    self.b.ins().select(first, a, b)
+                })
+            }
+            Builtin::Abs => {
+                let value = self.expr(&args[0]);
+                if args[0].ty == Type::Float {
+                    return Some(self.b.ins().fabs(value));
+                }
+                // Only the lowest int has no positive partner.
+                let zero = self.int(0);
+                let (opposite, overflow) = self.b.ins().ssub_overflow(zero, value);
+                self.fail_if(overflow, Failure::TooBig, line, None);
+                let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, value, 0);
+                Some(self.b.ins().select(negative, opposite, value))
             }
             Builtin::Int => {
                 let value = self.expr(&args[0]);

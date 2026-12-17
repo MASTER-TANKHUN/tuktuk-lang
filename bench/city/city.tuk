@@ -8,16 +8,6 @@
 #  6. จำนวนแบบของค่าโดยสารรวมเมื่อจับคู่ผู้โดยสาร (Number theoretic transform)
 #  7. สมดุลราคา 250 เขตพร้อมกัน (Gaussian elimination)
 
-fn min(a: int, b: int) -> int {
-  if a < b { return a }
-  return b
-}
-
-fn max(a: int, b: int) -> int {
-  if a > b { return a }
-  return b
-}
-
 # ตัวสุ่มที่ให้เลขชุดเดิมทุกครั้งและทุกภาษา
 fn random(seed: [int], limit: int) -> int {
   seed[0] = (seed[0] * 1103515245 + 12345) % 2147483648

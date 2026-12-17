@@ -257,6 +257,53 @@ fn lists_grow_index_and_iterate() {
 }
 
 #[test]
+fn pop_takes_the_last_item_of_every_type() {
+    prints("let a = [1, 2]\nlet f = [0.5, 1.5]\nlet b = [true, false, true]\nlet t = [\"x\", \"longer than seven\"]\nlet g = [[1], [2, 3]]\nprint(\"{pop(a)} {pop(f)} {pop(b)} {pop(t)} {pop(g)}\")\nprint(\"{a} {f} {b} {t} {g}\")\npop(a)\npush(a, 7)\npush(b, true)\nprint(\"{a} {b}\")", "2 1.5 true longer than seven [2, 3]\n[1] [0.5] [true, false] [\"x\"] [[1]]\n[7] [true, false, true]");
+    // Each part runs from left to right, and an index is checked against the list as it is then.
+    prints("let a = [1, 5, 3, 9]\nprint(pop(a) - pop(a))\na[0] = pop(a)\nprint(a)", "6\n[5]");
+    fails("let a = [0, 1]\nprint(a[pop(a)])", &["index 1", "1 item", "app.tuk:2"]);
+    fails("let a = [0, 1]\na[1] = pop(a)", &["index 1", "app.tuk:2"]);
+    fails("let a = [0, 1]\na[1] += pop(a)", &["index 1", "app.tuk:2"]);
+    fails("let a: [int] = []\nprint(1)\npop(a)", &["pop-empty", "app.tuk:3"]);
+}
+
+#[test]
+fn a_loop_never_reads_items_that_were_popped() {
+    for (pops, helper) in [("pop(xs)", ""), ("eat(xs)", "fn eat(l: [int]) { pop(l) }\n"), ("far(xs)", "fn far(l: [int]) { eat(l) }\nfn eat(l: [int]) { pop(l) }\n"), ("let ys = xs; pop(ys)", ""), ("for y in [1] { pop(xs) }", "")] {
+        prints(&format!("{helper}let xs = [1, 2, 3, 4, 5]\nfor x in xs {{ print(x); {pops} }}\nprint(xs)"), "1\n2\n3\n[1, 2]");
+        prints(&format!("{helper}let xs = [1, 2, 3, 4]\nfor x in xs {{ {pops}; if x == 1 {{ continue }}; print(x) }}"), "2");
+    }
+    // An inner loop that pops another list, and items that are put back.
+    prints("let xs = [1, 2, 3]\nfor x in xs { for y in [7] { let z = [y]; pop(z) }; pop(xs); push(xs, x * 10); push(xs, 0) }\nprint(xs)", "[1, 2, 10, 20, 100, 0]");
+    // A buffer that a loop uses again is whole each time round.
+    prints("for i in 1..3 {\n  let xs = [i; 3]\n  for x in xs { print(x); pop(xs) }\n  print(len(xs))\n}", "1\n1\n1\n2\n2\n1");
+}
+
+#[test]
+fn swap_exchanges_two_items() {
+    prints("let a = [1, 2, 3]\nswap(a, 0, 2)\nswap(a, 1, 1)\nlet b = [true, false]\nswap(b, 0, 1)\nlet g = [[1], [2, 3]]\nswap(g, 1, 0)\nlet t = [\"x\", \"longer than seven\"]\nswap(t, 0, 1)\nprint(\"{a} {b} {g} {t}\")", "[3, 2, 1] [false, true] [[2, 3], [1]] [\"longer than seven\", \"x\"]");
+    fails("let a = [1, 2]\nswap(a, 0, 2)", &["index 2", "app.tuk:2"]);
+    fails("let a = [1, 2]\nswap(a, -1, 0)", &["index -1", "app.tuk:2"]);
+    fails("var a = 1\nvar b = 2\nswap(a, b)", &["wrong-argument-count", "swap(list, index, index)"]);
+    fails("swap(1, 2, 3)", &["not-a-list"]);
+    fails("swap([1], 0, 0.5)", &["type-mismatch"]);
+}
+
+#[test]
+fn min_max_and_abs() {
+    let low = "let low = -9223372036854775807 - 1\n";
+    prints(&format!("{low}print(\"{{min(2, -3)}} {{max(2, -3)}} {{min(low, 5)}} {{max(low, 5)}} {{min(4, 4)}} {{abs(-7)}} {{abs(7)}} {{abs(0)}} {{abs(low + 1)}}\")"), "-3 2 -9223372036854775808 5 4 7 7 0 9223372036854775807");
+    fails(&format!("{low}print(abs(low))"), &["result-too-big", "app.tuk:2"]);
+    // A float that isn't a number stays visible, on whichever side it is.
+    prints("let nan = 0.0 / 0.0\nprint(\"{min(1.5, 0.5)} {max(1, 2.5)} {abs(-0.5)} {min(nan, 1)} {min(1, nan)} {max(nan, 1)} {max(1, nan)} {abs(-0.0)}\")", "0.5 2.5 0.5 NaN NaN NaN NaN 0.0");
+    fails("let n = 1\nprint(min(n, 0.5))", &["mixed-types", "float(...)"]);
+    fails("print(max(\"a\", \"b\"))", &["type-mismatch", "needs int or float"]);
+    fails("print(abs(true))", &["type-mismatch"]);
+    fails("print(min([1, 2]))", &["wrong-argument-count", "min(a, b)"]);
+    fails("fn min(a: int, b: int) -> int { return a }", &["already-defined"]);
+}
+
+#[test]
 fn lists_hold_every_type() {
     prints("let b = [true, false]\nb[1] = true\nprint(b)\nprint([1.5, 2])\nprint([\"a\", \"b\"])\nlet grid = [[1, 2], [3]]\npush(grid[1], 4)\nprint(grid)\nlet empty: [int] = []\nprint(empty)\nprint([0; 3])", "[true, true]\n[1.5, 2.0]\n[\"a\", \"b\"]\n[[1, 2], [3, 4]]\n[]\n[0, 0, 0]");
 }

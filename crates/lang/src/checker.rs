@@ -19,6 +19,8 @@ pub struct TFunction {
     pub body: Vec<TStmt>,
     /// Local IDs with a single loop-local definition and no escaping uses.
     pub scratch: HashSet<usize>,
+    /// Calls `pop`, the only thing that makes a list shorter.
+    pub pops: bool,
     pub line: u32,
 }
 
@@ -29,7 +31,8 @@ pub enum TStmt {
     If(TExpr, Vec<TStmt>, Vec<TStmt>),
     While(TExpr, Vec<TStmt>),
     ForRange { local: usize, from: TExpr, to: TExpr, step: Option<TExpr>, reverse: bool, body: Vec<TStmt> },
-    ForEach { local: usize, list: TExpr, body: Vec<TStmt> },
+    /// `may_pop`: the body calls `pop`, or a function that could.
+    ForEach { local: usize, list: TExpr, may_pop: bool, body: Vec<TStmt> },
     Return(Option<TExpr>),
     Break,
     Continue,
@@ -64,6 +67,11 @@ pub enum Builtin {
     Str,
     Len,
     Push,
+    Pop,
+    Swap,
+    Min,
+    Max,
+    Abs,
     Int,
     Float,
     Sqrt,
@@ -71,11 +79,16 @@ pub enum Builtin {
 }
 
 /// Name, meaning, and how to call it.
-pub const BUILTINS: [(&str, Builtin, &str); 8] = [
+pub const BUILTINS: [(&str, Builtin, &str); 13] = [
     ("print", Builtin::Print, "print(value)"),
     ("str", Builtin::Str, "str(value) -> text"),
     ("len", Builtin::Len, "len(list or text) -> int"),
     ("push", Builtin::Push, "push(list, value)"),
+    ("pop", Builtin::Pop, "pop(list) -> the last item"),
+    ("swap", Builtin::Swap, "swap(list, index, index)"),
+    ("min", Builtin::Min, "min(a, b) -> the lower number"),
+    ("max", Builtin::Max, "max(a, b) -> the higher number"),
+    ("abs", Builtin::Abs, "abs(number) -> the number without its sign"),
     ("int", Builtin::Int, "int(float) -> int"),
     ("float", Builtin::Float, "float(int) -> float"),
     ("sqrt", Builtin::Sqrt, "sqrt(float) -> float"),
@@ -122,6 +135,8 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         loops: 0,
         scratch: HashSet::new(),
         calls_user: false,
+        pops: false,
+        may_pop: false,
         errors: Vec::new(),
     };
     let no_consts = HashMap::new();
@@ -156,7 +171,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         errors.sort_by_key(|e| e.span.start);
         return Err(errors);
     }
-    functions.push(TFunction { locals: main.locals, params: 0, returns: Type::Nothing, body, scratch: main.scratch, line: 1 });
+    functions.push(TFunction { locals: main.locals, params: 0, returns: Type::Nothing, body, scratch: main.scratch, pops: main.pops, line: 1 });
     Ok(TProgram { main: functions.len() - 1, functions })
 }
 
@@ -182,6 +197,9 @@ struct Checker<'a> {
     loops: u32,
     scratch: HashSet<usize>,
     calls_user: bool,
+    pops: bool,
+    /// Seen a `pop` or a call since the innermost `for x in list` began.
+    may_pop: bool,
     errors: Vec<Error>,
 }
 
@@ -206,6 +224,7 @@ impl<'a> Checker<'a> {
             // A shared site cannot have two active invocations. Only leaf
             // functions and the non-callable top level satisfy this proof.
             scratch: if self.calls_user { HashSet::new() } else { self.scratch },
+            pops: self.pops,
             body,
             line: self.lines.line(function.span.start),
         };
@@ -384,7 +403,11 @@ impl<'a> Checker<'a> {
                 };
                 self.scoped(|c| {
                     let local = c.define(name, *item, Origin::ParamOrLoop, &stmt.span)?;
-                    Ok(TStmt::ForEach { local, list: checked, body: c.loop_body(body) })
+                    let before = std::mem::take(&mut c.may_pop);
+                    let body = c.loop_body(body);
+                    let may_pop = c.may_pop;
+                    c.may_pop |= before;
+                    Ok(TStmt::ForEach { local, list: checked, may_pop, body })
                 })?
             }
             StmtKind::Return(value) => {
@@ -495,8 +518,8 @@ impl<'a> Checker<'a> {
         Ok(value)
     }
 
-    /// Only for immediate indexing, len and for-each. These operations
-    /// neither retain the list nor resize it. Child expressions use value().
+    /// Only for immediate indexing, len, for-each, pop and swap. These operations
+    /// neither retain the list nor grow it. Child expressions use value().
     fn transient_value(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
         let mut value = self.expr(expr, want)?;
         if value.ty == Type::Nothing {
@@ -670,6 +693,7 @@ impl<'a> Checker<'a> {
             return Err(suggest(Error::new("unknown-function", span, format!("there is no function `{name}`")), name, known));
         };
         self.calls_user = true;
+        self.may_pop = true;
         count_args(name, function.params.len(), args, span).map_err(|error| {
             let params: Vec<_> = function.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
             error.hint(format!("it is defined as `fn {name}({})`", params.join(", ")))
@@ -683,7 +707,8 @@ impl<'a> Checker<'a> {
         let line = self.lines.line(span.start);
         let count = match builtin {
             Builtin::Clock => 0,
-            Builtin::Push => 2,
+            Builtin::Push | Builtin::Min | Builtin::Max => 2,
+            Builtin::Swap => 3,
             _ => 1,
         };
         count_args(name, count, args, span).map_err(|e| e.hint(format!("use it like this: `{usage}`")))?;
@@ -712,6 +737,39 @@ impl<'a> Checker<'a> {
                 values.push(list);
                 values.push(self.value_of(&args[1], &item)?);
                 Type::Nothing
+            }
+            Builtin::Pop => {
+                let list = self.transient_value(&args[0], None)?;
+                let Type::List(item) = list.ty.clone() else {
+                    let message = format!("`pop` needs a list, but this is {}", list.ty);
+                    return Err(Error::new("not-a-list", &args[0].span, message));
+                };
+                values.push(list);
+                (self.pops, self.may_pop) = (true, true);
+                *item
+            }
+            Builtin::Swap => {
+                let (list, first, _) = self.item(&args[0], &args[1])?;
+                values.extend([list, first, self.value_of(&args[2], &Type::Int)?]);
+                Type::Nothing
+            }
+            Builtin::Min | Builtin::Max | Builtin::Abs => {
+                for arg in args {
+                    let value = self.value(arg, None)?;
+                    if !matches!(value.ty, Type::Int | Type::Float) {
+                        let message = format!("`{name}` needs int or float, but this is {}", value.ty);
+                        return Err(Error::new("type-mismatch", &arg.span, message));
+                    }
+                    values.push(value);
+                }
+                if let [left, right] = &mut values[..] {
+                    both_float(left, right);
+                    if left.ty != right.ty {
+                        let message = format!("`{name}` can't mix {} and {}", left.ty, right.ty);
+                        return Err(Error::new("mixed-types", span, message).hint("convert the int with `float(...)`"));
+                    }
+                }
+                values[0].ty.clone()
             }
             Builtin::Int => {
                 let value = self.value(&args[0], None)?;

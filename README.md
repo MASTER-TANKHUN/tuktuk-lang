@@ -67,7 +67,7 @@ function call, so the program runs much more slowly than with `run`.
 | Types | `int` (64 bit), `float`, `bool`, `text`, lists such as `[int]` |
 | Variables | `let` can't change, `var` can. `const` is one value the whole file can use. Names can be in any language |
 | Control | `if`/`else`, `while`, `for i in 0..10`, `for x in list`, `break`, `continue` |
-| Built in | `print` `str` `len` `push` `int` `float` `sqrt` `clock` |
+| Built in | `print` `str` `len` `push` `pop` `swap` `min` `max` `abs` `int` `float` `sqrt` `clock` |
 
 Integer overflow, division by zero, a bad index and endless recursion stop the program with a
 message and a line number. They never give a wrong answer silently.

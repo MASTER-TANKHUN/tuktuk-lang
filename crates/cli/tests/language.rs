@@ -403,6 +403,26 @@ fn more_type_mistakes() {
 }
 
 #[test]
+fn a_loop_that_only_ends_by_returning_needs_no_return_after_it() {
+    prints("fn f(n: int) -> int {\n  var i = 0\n  while true {\n    i += 1\n    if i * i > n { return i }\n  }\n}\nprint(f(50))", "8");
+    // A `break` in an inner loop doesn't leave the outer one, and a const is the same as `true`.
+    prints("const on = true\nfn f() -> int {\n  var n = 0\n  while on {\n    for i in 0..9 { if i == 2 { break }; n += 1 }\n    for x in [1] { break }\n    while true { break }\n    if n > 5 { return n } else { continue }\n  }\n}\nprint(f())", "6");
+    prints("fn f(a: bool) -> text { if a { while true { return \"in\" } } else { return \"out\" } }\nprint(f(true) + f(false))", "inout");
+    for body in [
+        "while true { break }",
+        "while true { if 1 < 2 { return 1 } else { if 2 < 3 { break } } }",
+        "while 1 < 2 { return 1 }",
+        "while false { return 1 }",
+        "while not false { return 1 }",
+        "for i in 0..9 { return i }",
+        "for i in 0..9 { while true { return i } }",
+        "if 1 < 2 { while true { } }",
+    ] {
+        fails(&format!("fn f() -> int {{ {body} }}"), &["missing-return"]);
+    }
+}
+
+#[test]
 fn syntax_mistakes() {
     fails("print(1", &["`)`"]);
     fails("let = 5", &["name"]);

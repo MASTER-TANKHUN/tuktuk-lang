@@ -882,6 +882,17 @@ fn always_returns(body: &[TStmt]) -> bool {
     body.iter().any(|stmt| match stmt {
         TStmt::Return(_) => true,
         TStmt::If(_, then, otherwise) => always_returns(then) && always_returns(otherwise),
+        // The only other way out of such a loop is a `break`.
+        TStmt::While(TExpr { kind: TKind::Bool(true), .. }, body) => !breaks(body),
+        _ => false,
+    })
+}
+
+/// Whether a `break` here leaves the loop around `body`. One in an inner loop only leaves that one.
+fn breaks(body: &[TStmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        TStmt::Break => true,
+        TStmt::If(_, then, otherwise) => breaks(then) || breaks(otherwise),
         _ => false,
     })
 }

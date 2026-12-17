@@ -231,7 +231,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "missing-return",
         tip: "add a `return` at the end of the function",
-        why: "A function with `-> type` must return a value whatever happens, including when no `if` matches. A `return` inside a loop doesn't count, because the loop may not run.",
+        why: "A function with `-> type` must return a value whatever happens, including when no `if` matches. A `return` inside a loop doesn't count, because the loop may not run. Only `while true` without a `break` needs nothing after it, because it can't end in another way.",
         wrong: "fn sign(n: int) -> int {\n  if n > 0 { return 1 }\n}",
         right: "fn sign(n: int) -> int {\n  if n > 0 { return 1 }\n  return 0\n}",
     },

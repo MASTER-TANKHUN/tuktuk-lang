@@ -187,6 +187,24 @@ hello world
 1024
 ```
 
+Every path must end with a `return`. After `while true` without a `break` nothing is needed:
+
+```tuktuk
+print(first_power_above(1000))
+
+fn first_power_above(limit: int) -> int {
+  var n = 1
+  while true {
+    if n > limit { return n }
+    n *= 2
+  }
+}
+```
+
+```output
+1024
+```
+
 ## Lists
 
 ```tuktuk

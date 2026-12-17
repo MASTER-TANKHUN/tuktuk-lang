@@ -10,11 +10,12 @@ const MAX_PARAMS: usize = 255;
 
 pub fn parse(source: &str) -> Result<Program, Error> {
     let mut parser = Parser { source, tokens: lex(source, 0..source.len())?, at: 0, nesting: 0 };
-    let mut program = Program { functions: Vec::new(), main: Vec::new() };
+    let mut program = Program { consts: Vec::new(), functions: Vec::new(), main: Vec::new() };
     loop {
         parser.skip_empty_statements();
         match parser.peek() {
             Token::EndOfFile => return Ok(program),
+            Token::Key("const") => program.consts.push(parser.constant()?),
             Token::Key("fn") => program.functions.push(parser.function()?),
             _ => program.main.push(parser.statement()?),
         }
@@ -125,6 +126,21 @@ impl Parser<'_> {
 
     // ---- definitions and statements
 
+    fn constant(&mut self) -> Result<Const, Error> {
+        let (name, span, ty, value) = self.definition("the const")?;
+        Ok(Const { name, span, ty, value })
+    }
+
+    /// What `let`, `var` and `const` share: `name: type = value`, with the type left out or not.
+    fn definition(&mut self, what: &str) -> Result<(String, Span, Option<Type>, Expr), Error> {
+        self.advance();
+        let (name, span) = self.name(what)?;
+        let ty = if self.accept(Token::Symbol(":")) { Some(self.ty()?) } else { None };
+        self.expect("=", "and a value")?;
+        self.skip_lines();
+        Ok((name, span, ty, self.expr()?))
+    }
+
     fn function(&mut self) -> Result<Function, Error> {
         self.advance();
         let (name, span) = self.name("the function")?;
@@ -203,12 +219,7 @@ impl Parser<'_> {
         let Token::Key(key) = *self.peek() else { return self.simple_statement() };
         let kind = match key {
             "let" | "var" => {
-                self.advance();
-                let (name, span) = self.name("the variable")?;
-                let ty = if self.accept(Token::Symbol(":")) { Some(self.ty()?) } else { None };
-                self.expect("=", "and a value")?;
-                self.skip_lines();
-                let value = self.expr()?;
+                let (name, span, ty, value) = self.definition("the variable")?;
                 return Ok(Stmt { kind: StmtKind::Define { name, can_change: key == "var", ty, value }, span });
             }
             "if" => self.if_statement()?,
@@ -255,6 +266,7 @@ impl Parser<'_> {
                 self.advance();
                 StmtKind::Continue
             }
+            "const" => return Err(Error::new("const-in-block", &start, "a const can't be defined inside a block")),
             "fn" => return Err(Error::new("function-in-block", &start, "functions can't be defined inside a block")),
             _ => return self.simple_statement(),
         };

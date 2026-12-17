@@ -105,14 +105,15 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
     }
 
     let top_level = program.main.iter().filter_map(|s| match &s.kind {
-        StmtKind::Define { name, .. } => Some(name.as_str()),
+        StmtKind::Define { name, can_change, value, .. } => Some((name.as_str(), !can_change && is_literal(value))),
         _ => None,
     });
-    let top_level: Vec<&str> = top_level.collect();
+    let top_level: HashMap<&str, bool> = top_level.collect();
 
     let lines = Lines::of(source);
-    let new = |returns: Option<Type>| Checker {
+    let new = |returns: Option<Type>, consts| Checker {
         lines: &lines,
+        consts,
         signatures: &signatures,
         top_level: &top_level,
         returns,
@@ -123,13 +124,29 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         calls_user: false,
         errors: Vec::new(),
     };
+    let no_consts = HashMap::new();
+    let mut consts = HashMap::new();
+    for constant in &program.consts {
+        let name = constant.name.as_str();
+        let checked = if consts.contains_key(name) {
+            let error = Error::new("already-defined", &constant.span, format!("the const `{name}` is already defined"));
+            Err(error.hint("pick another name for one of them"))
+        } else if !is_literal(&constant.value) {
+            Err(Error::new("const-value", &constant.value.span, "a const holds one value written out, not a calculation"))
+        } else {
+            new(None, &no_consts).constant(constant)
+        };
+        consts.insert(name, checked.is_ok().then_some(constant));
+        errors.extend(checked.err());
+    }
+
     let mut functions = Vec::new();
     for function in &program.functions {
-        let (function, mut found) = new(Some(function.returns.clone())).function(function);
+        let (function, mut found) = new(Some(function.returns.clone()), &consts).function(function);
         functions.push(function);
         errors.append(&mut found);
     }
-    let mut main = new(None);
+    let mut main = new(None, &consts);
     let body = main.statements(&program.main);
     errors.append(&mut main.errors);
     if !errors.is_empty() {
@@ -152,8 +169,11 @@ enum Origin {
 
 struct Checker<'a> {
     lines: &'a Lines,
+    /// `None` for a const with a mistake.
+    consts: &'a HashMap<&'a str, Option<&'a Const>>,
     signatures: &'a HashMap<&'a str, (usize, &'a Function)>,
-    top_level: &'a [&'a str],
+    /// Variables outside any function, and whether each could be a `const`.
+    top_level: &'a HashMap<&'a str, bool>,
     /// `None` outside any function.
     returns: Option<Type>,
     locals: Vec<Type>,
@@ -165,7 +185,7 @@ struct Checker<'a> {
     errors: Vec<Error>,
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
     fn function(mut self, function: &Function) -> (TFunction, Vec<Error>) {
         for param in &function.params {
             if let Err(error) = self.define(&param.name, param.ty.clone(), Origin::ParamOrLoop, &param.span) {
@@ -206,6 +226,11 @@ impl Checker<'_> {
             return Err(Error::new("too-complex", span, message).hint("keep many values in a list, or use more functions"));
         }
         let scope = self.scopes.last_mut().expect("there is always a scope");
+        if self.consts.contains_key(name) {
+            scope.insert(name.to_string(), None);
+            return Err(Error::new("already-defined", span, format!("`{name}` is already a const"))
+                .hint("pick another name for this variable"));
+        }
         if scope.contains_key(name) {
             // Nobody knows which of the two was meant, so later uses aren't judged.
             scope.insert(name.to_string(), None);
@@ -221,12 +246,32 @@ impl Checker<'_> {
             return found.ok_or_else(Error::echo);
         }
         let error = Error::new("unknown-name", span, format!("`{name}` isn't defined"));
-        if self.returns.is_some() && self.top_level.contains(&name) {
+        if self.returns.is_some() && let Some(&could_be_const) = self.top_level.get(name) {
             let error = Error::new("outside-variable", span, format!("functions can't see `{name}`, it is outside them"));
-            return Err(error.hint(format!("pass `{name}` as a parameter")));
+            return Err(error.hint(if could_be_const {
+                format!("define it with `const {name}` instead of `let {name}`, or pass it as a parameter")
+            } else {
+                format!("pass `{name}` as a parameter")
+            }));
         }
-        let known = self.scopes.iter().flat_map(|scope| scope.keys().map(String::as_str));
+        let known = self.scopes.iter().flat_map(|scope| scope.keys().map(String::as_str)).chain(self.consts.keys().copied());
         Err(suggest(error, name, known))
+    }
+
+    /// The const with this name. A variable that wrongly took the name comes first, so that its
+    /// uses aren't judged.
+    fn find_const(&self, name: &str) -> Option<Result<&'a Const>> {
+        if self.scopes.iter().any(|scope| scope.contains_key(name)) {
+            return None;
+        }
+        self.consts.get(name).map(|constant| constant.ok_or_else(Error::echo))
+    }
+
+    fn constant(&mut self, constant: &Const) -> Result<TExpr> {
+        match &constant.ty {
+            Some(ty) => self.value_of(&constant.value, ty),
+            None => self.value(&constant.value, None),
+        }
     }
 
     fn scoped<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -372,6 +417,11 @@ impl Checker<'_> {
         let whole = target.span.start..value.span.end;
         match &target.kind {
             ExprKind::Name(name) => {
+                if let Some(constant) = self.find_const(name) {
+                    constant?;
+                    return Err(Error::new("cannot-change", &target.span, format!("`{name}` is a const, it can't be changed"))
+                        .hint("use a `var` with another name"));
+                }
                 let (local, origin) = self.find(name, &target.span)?;
                 if origin != Origin::Var {
                     return Err(Error::new("cannot-change", &target.span, format!("`{name}` can't be changed")).hint(match origin {
@@ -466,6 +516,10 @@ impl Checker<'_> {
             ExprKind::Bool(b) => (Type::Bool, TKind::Bool(*b)),
             ExprKind::Text(parts) => return self.text(parts, line),
             ExprKind::Name(name) => {
+                // Its value goes here, as if it were typed in this place.
+                if let Some(constant) = self.find_const(name) {
+                    return Ok(TExpr { line, ..self.constant(constant?)? });
+                }
                 let (local, _) = self.find(name, &expr.span)?;
                 (self.locals[local].clone(), TKind::Local(local))
             }
@@ -682,6 +736,16 @@ impl Checker<'_> {
             }
         };
         Ok(TExpr { ty, kind: TKind::Builtin(builtin, values), line })
+    }
+}
+
+/// A number, a bool, or text without `{ }`.
+fn is_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+        ExprKind::Text(parts) => parts.iter().all(|part| matches!(part, TextPart::Plain(_))),
+        ExprKind::Negate(inner) => is_literal(inner),
+        _ => false,
     }
 }
 

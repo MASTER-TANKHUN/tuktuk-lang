@@ -101,6 +101,20 @@ pub const TOPICS: &[Topic] = &[
         right: "if true { hello() }\nfn hello() { print(\"hi\") }",
     },
     Topic {
+        name: "const-in-block",
+        tip: "move the const out of the block, or use `let`",
+        why: "A const is visible in the whole file, so it is defined at the outer level. For a value that only one block needs, use `let`.",
+        wrong: "fn price(n: int) -> int {\n  const each = 35\n  return n * each\n}",
+        right: "const each = 35\nfn price(n: int) -> int { return n * each }",
+    },
+    Topic {
+        name: "const-value",
+        tip: "write the result itself, or use `let` and pass it as a parameter",
+        why: "A const holds one number, bool or text that is written out, such as `60`, `-1.5` or `\"hi\"`. Calculations, calls, lists, other consts and text with `{ }` belong in `let`.",
+        wrong: "const day = 24 * 60\nprint(day)",
+        right: "const day = 1440\nprint(day)",
+    },
+    Topic {
         name: "bad-target",
         tip: "put a variable or a list item on the left of `=`",
         why: "`=` stores a value somewhere, so its left side must be a place: `x` or `items[0]`.",
@@ -125,7 +139,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "outside-variable",
         tip: "pass the value as a parameter",
-        why: "A function only sees its parameters and its own variables. Everything it depends on is visible in its first line.",
+        why: "A function only sees its parameters, its own variables, and every `const`. A value that never changes can be a `const`; anything else is passed, so that the function's first line shows what it depends on.",
         wrong: "let rate = 7\nfn tax(price: int) -> int { return price * rate / 100 }\nprint(tax(200))",
         right: "let rate = 7\nfn tax(price: int, rate: int) -> int { return price * rate / 100 }\nprint(tax(200, rate))",
     },
@@ -139,14 +153,14 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "already-defined",
         tip: "pick another name, or drop `let` to change the existing variable",
-        why: "Two things with one name in the same block would be confusing. An inner block may reuse a name.",
+        why: "Two things with one name in the same block would be confusing. An inner block may reuse the name of a variable, but a const keeps its name in the whole file.",
         wrong: "var x = 1\nvar x = 2",
         right: "var x = 1\nx = 2",
     },
     Topic {
         name: "cannot-change",
         tip: "define it with `var` instead of `let`",
-        why: "`let` promises that the variable stays the same. Parameters and loop variables can't change either. The items of a list can always change.",
+        why: "`let` promises that the variable stays the same. A `const`, parameters and loop variables can't change either. The items of a list can always change.",
         wrong: "let count = 0\ncount += 1",
         right: "var count = 0\ncount += 1\nlet items = [1, 2]\nitems[0] = 5",
     },

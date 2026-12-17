@@ -125,6 +125,35 @@ fn variables_change_and_scopes_shadow() {
 }
 
 #[test]
+fn a_const_is_its_value_everywhere() {
+    prints("print(wrap(7))\nconst mod = 5\nconst low = -3\nconst name: text = \"ตุ๊ก \\{\\}\"\nconst on = true\nfn wrap(n: int) -> int {\n  if not on { return 0 }\n  return n % mod + -low\n}\nprint(\"{name} {low} {on}\")\nfor i in 0..mod step 2 { print(i) }", "5\nตุ๊ก {} -3 true\n0\n2\n4");
+    // A whole number fits a float, exactly as if it were typed there.
+    prints("const n = 2\nconst rate: float = 3\nlet xs: [float] = [n, rate]\nprint(xs)\nprint(1.5 * n)\nprint(5 / n)\nprint(if n > 1 { 0.5 } else { n })", "[2.0, 3.0]\n3.0\n2\n0.5");
+    fails("const big = 9007199254740993\nprint(1.5 * big)", &["mixed-types"]);
+    // Errors point at the place of use.
+    fails("const zero = 0\nprint(1)\nprint(5 / zero)", &["divide-by-zero", "app.tuk:3"]);
+    fails("const zero = 0\nprint(1)\nfor i in 0..3 step zero { }", &["bad-step", "app.tuk:3"]);
+}
+
+#[test]
+fn consts_that_are_written_wrong() {
+    for value in ["1 + 1", "other", "len(\"a\")", "[1]", "\"{1}\"", "not true", "if true { 1 } else { 2 }"] {
+        fails(&format!("const other = 1\nconst a = {value}\nprint(a)"), &["const-value", "app.tuk:2:11"]);
+    }
+    fails("const a: int = 1.5", &["type-mismatch"]);
+    fails("const a = -\"x\"", &["wrong-operator"]);
+    fails("const a = 1\nconst a = 2", &["already-defined", "app.tuk:2:7"]);
+    fails("const a = 1\na += 2", &["cannot-change", "is a const"]);
+    fails("fn f() { while true { const a = 1 } }", &["const-in-block"]);
+    fails("let rate = 7\nfn f() { print(rate) }", &["outside-variable", "const rate"]);
+    // No variable can take the name, whichever comes first, and its uses aren't more errors.
+    for other in ["let a = \"x\"; print(a + \"y\")", "for a in 0..2 { }", "for a in [1] { }", "fn f(a: text) { print(a + \"y\") }", "if true { var a = \"x\"; a += \"y\" }"] {
+        let o = tuktuk("check", &format!("{other}\nconst a = 1"));
+        assert_eq!((o.code, o.err.matches("error[").count(), o.err.contains("is already a const")), (1, 1, true), "{}", o.err);
+    }
+}
+
+#[test]
 fn if_else_chains() {
     prints("fn size(n: int) -> text {\n  if n < 10 { return \"small\" } else if n < 100 { return \"medium\" } else { return \"large\" }\n}\nprint(size(5))\nprint(size(50))\nprint(size(500))", "small\nmedium\nlarge");
 }

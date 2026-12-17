@@ -7,12 +7,12 @@ network, exceptions or classes. Every example here is run by the tests.
 
 - One statement on each line. Use `;` to put two on one line.
 - Comments start with `#`.
-- `let` can't change, `var` can.
+- `let` can't change, `var` can. `const` is one written value that the whole file can use.
 - Types never convert by themselves. Use `int(...)`, `float(...)` and `str(...)`. Only a whole number
   written by itself fits a float: `let x: float = 3` works, `let x: float = 1 / 2` is an error, and
   `1.0 / 2` is 0.5.
 - Conditions must be `bool`. There is no "truthy" value: write `if n != 0`, not `if n`.
-- Functions can't see variables outside them. Pass what they need.
+- Functions can't see variables outside them, only `const`. Pass what they need.
 - Lists start at index 0. Ranges don't include their end.
 - Lists are shared, not copied: a function that changes a list changes the caller's list.
 - `for x in list` visits the items the list had when the loop started, also if the loop adds more.
@@ -46,6 +46,22 @@ true
 | `bool` | `true` `false` | `and` `or` `not` |
 | `text` | `"hi"` | Double quotes only. `==` and `!=` compare it, `<` doesn't |
 | `[int]` | `[1, 2]` | A list with items of one type. Any type works, also `[[int]]` |
+
+`const` names a number, bool or text that is written out. Functions can use it, also above its
+definition, and no variable may take its name. It costs nothing: each use is the value itself.
+
+```tuktuk
+const vat = 7
+const shop = "Tuktuk"
+
+fn with_vat(price: int) -> int { return price + price * vat / 100 }
+
+print("{shop}: {with_vat(200)}")
+```
+
+```output
+Tuktuk: 214
+```
 
 ## Text
 
@@ -246,6 +262,7 @@ print(str(5) + "!")
 | `range(9, -1, -1)` | `reverse 0..10` |
 | `xs.append(v)`, `xs.length` | `push(xs, v)`, `len(xs)` |
 | `string`, `str`, `boolean`, `List<int>` | `text`, `text`, `bool`, `[int]` |
+| `#define N 5`, `static final`, a global variable | `const n = 5` outside any function |
 | `null`, `None` | Doesn't exist |
 | Last expression is the result | Write `return` |
 

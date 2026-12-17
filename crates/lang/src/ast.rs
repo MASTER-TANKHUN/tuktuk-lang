@@ -142,7 +142,16 @@ pub struct Function {
     pub body: Vec<Stmt>,
 }
 
+/// One value written out, visible everywhere in the file.
+pub struct Const {
+    pub name: String,
+    pub span: Span,
+    pub ty: Option<Type>,
+    pub value: Expr,
+}
+
 pub struct Program {
+    pub consts: Vec<Const>,
     pub functions: Vec<Function>,
     /// Statements outside any function, in order.
     pub main: Vec<Stmt>,

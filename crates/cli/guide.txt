@@ -82,6 +82,21 @@ if score >= 80 {
 pass
 ```
 
+`if` can also give a value. Then it needs `else`, and each side holds one value, both of the same
+type. Inside a longer expression it needs parentheses.
+
+```tuktuk
+let score = 72
+let grade = if score >= 80 { "A" } else if score >= 50 { "B" } else { "C" }
+print(grade)
+print(100 + (if score > 70 { 5 } else { 0 }))
+```
+
+```output
+B
+105
+```
+
 ## Loops
 
 ```tuktuk
@@ -226,6 +241,7 @@ print(str(5) + "!")
 | `'text'`, `f"{x}"`, `` `${x}` `` | `"{x}"` |
 | `x++` | `x += 1` |
 | `elif` | `else if` |
+| `a ? b : c`, `b if a else c` | `if a { b } else { c }` |
 | `range(10)`, `range(0, 10, 2)` | `0..10`, `0..10 step 2` |
 | `range(9, -1, -1)` | `reverse 0..10` |
 | `xs.append(v)`, `xs.length` | `push(xs, v)`, `len(xs)` |

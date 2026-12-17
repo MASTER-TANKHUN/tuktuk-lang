@@ -130,6 +130,41 @@ fn if_else_chains() {
 }
 
 #[test]
+fn if_gives_a_value() {
+    prints("let n = 7\nlet size = if n < 5 { \"small\" } else if n < 10 { \"medium\" } else { \"big\" }\nprint(size)\nprint(1 + (if n > 5 { n * 2 } else { 0 }))", "medium\n15");
+    prints("fn sign(n: int) -> int {\n  return if n < 0 {\n    -1\n  }\n  else if n == 0 { 0 } else {\n    1\n  }\n}\nprint([sign(-5), sign(0), sign(9)])", "[-1, 0, 1]");
+    // Every type works, and only the chosen side runs.
+    prints("fn say(n: int) -> int { print(n); return n }\nlet yes = true\nlet xs = if yes { [1, 2] } else { [0; say(9)] }\npush(xs, if not yes { say(8) } else { say(3) })\nprint(xs)\nprint(if yes { 1.5 } else { 0.5 })\nif if yes { false } else { true } { print(\"no\") }", "3\n[1, 2, 3]\n1.5");
+    // The list that comes out is the same list, not a new one.
+    prints("let kept: [[int]] = []\nfor i in 0..2 {\n  let a = [i; 2]\n  push(kept, if i == 0 { a } else { a })\n}\nprint(kept)", "[[0, 0], [1, 1]]");
+    fails("let zero = 0\nprint(if zero == 0 {\n  1 / zero\n} else { 2 })", &["divide-by-zero", "app.tuk:3"]);
+    // Only the shapes that can't overflow skip the check.
+    for value in ["if x >= 0 { x - -5 } else { x }", "if x >= 0 { x + 1 } else { x }", "if x % 2 == 0 { x / 2 } else { 3 * x + 1 }"] {
+        fails(&format!("let x = 9223372036854775807\nprint({value})"), &["result-too-big", "app.tuk:2"]);
+    }
+}
+
+#[test]
+fn if_values_agree_on_one_type() {
+    prints("let n = 5\nlet a: float = if n > 3 { 1 } else { 2 }\nprint(a)\nprint(if n > 9 { 2.5 } else if n > 3 { 1 } else { 2 })\nprint(0.5 * (if n > 3 { 3 } else { 4 }))\nlet none: [int] = if n > 3 { [] } else { [1] }\nprint(none)", "1.0\n1.0\n1.5\n[]");
+    fails("let n = 5\nlet a: float = if n > 3 { 1 } else { n }", &["type-mismatch", "app.tuk:2:38", "float(...)"]);
+    fails("let n = 5\nlet a = if n > 3 { 1 } else { \"x\" }", &["type-mismatch", "app.tuk:2:31"]);
+    fails("let n = 5\nprint(0.5 * (if n > 3 { 1 } else { n }))", &["mixed-types"]);
+}
+
+#[test]
+fn if_values_that_are_written_wrong() {
+    fails("let a = 1 + if true { 1 } else { 2 }", &["syntax", "put the whole `if` in parentheses"]);
+    fails("let a = if true { 1 }\nprint(a)", &["missing-else", "app.tuk:1:9"]);
+    fails("let a = if true { let b = 1; b } else { 2 }", &["syntax", "expected a value"]);
+    fails("let a = if true { 1; 2 } else { 2 }", &["syntax", "holds just that value"]);
+    fails("var b = 1\nlet a = if b = 1 { 1 } else { 2 }", &["assign-in-condition"]);
+    fails("let a = true ? 1 : 2", &["unknown-symbol", "if a { b } else { c }"]);
+    let deep = format!("let a = {}1{}", "if true { 1 } else ".repeat(5000) + "{ ", " }");
+    assert_eq!(tuktuk("check", &deep).code, 1);
+}
+
+#[test]
 fn loops_break_and_continue() {
     prints("var total = 0\nfor i in 0..10 {\n  if i == 3 { continue }\n  if i == 6 { break }\n  total += i\n}\nprint(total)\nvar n = 0\nwhile true {\n  n += 1\n  if n < 5 { continue }\n  break\n}\nprint(n)\nfor i in 5..5 { print(\"never\") }", "12\n5");
 }

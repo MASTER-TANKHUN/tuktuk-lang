@@ -170,12 +170,16 @@ impl Parser<'_> {
         }
     }
 
-    fn block(&mut self) -> Result<Vec<Stmt>, Error> {
+    fn open_block(&mut self) -> Result<(), Error> {
         if *self.peek() == Token::Symbol("=") {
             return Err(Error::new("assign-in-condition", &self.span(), "`=` changes a variable").hint("use `==` to compare"));
         }
+        self.expect("{", "to start a block")
+    }
+
+    fn block(&mut self) -> Result<Vec<Stmt>, Error> {
         let open = self.span();
-        self.expect("{", "to start a block")?;
+        self.open_block()?;
         self.nested(|p| {
             let mut body = Vec::new();
             loop {
@@ -305,7 +309,37 @@ impl Parser<'_> {
     // ---- expressions
 
     fn expr(&mut self) -> Result<Expr, Error> {
-        self.nested(|p| p.binary(0))
+        self.nested(|p| if *p.peek() == Token::Key("if") { p.if_value() } else { p.binary(0) })
+    }
+
+    /// An `if` that chooses a value. It takes the whole expression, so inside a longer one
+    /// it needs parentheses.
+    fn if_value(&mut self) -> Result<Expr, Error> {
+        let start = self.span();
+        self.advance();
+        let condition = self.expr()?;
+        let then = self.side()?;
+        // `else` may start on the next line.
+        self.skip_lines();
+        if !self.accept(Token::Key("else")) {
+            return Err(Error::new("missing-else", &start, "this `if` gives no value when the condition is false"));
+        }
+        let otherwise = if *self.peek() == Token::Key("if") { self.nested(Self::if_value)? } else { self.side()? };
+        let kind = ExprKind::If(Box::new(condition), Box::new(then), Box::new(otherwise));
+        Ok(Expr { kind, span: start.start..self.previous_end() })
+    }
+
+    /// `{ value }`
+    fn side(&mut self) -> Result<Expr, Error> {
+        self.open_block()?;
+        self.skip_lines();
+        let value = self.expr()?;
+        self.skip_lines();
+        if !self.accept(Token::Symbol("}")) {
+            let error = self.unexpected("expected `}` after the value");
+            return Err(error.hint("each side of an `if` that gives a value holds just that value"));
+        }
+        Ok(value)
     }
 
     /// Levels are those of `Op::level`; `not` sits at level 2, between `and` and the comparisons.
@@ -390,8 +424,10 @@ impl Parser<'_> {
             Token::Symbol("[") => self.list()?,
             unexpected => {
                 self.at -= 1;
+                let inner_if = unexpected == Token::Key("if");
                 self.tokens[self.at].0 = unexpected;
-                return Err(self.unexpected("expected a value"));
+                let error = self.unexpected("expected a value");
+                return Err(if inner_if { error.hint("put the whole `if` in parentheses: `(if a { b } else { c })`") } else { error });
             }
         };
         Ok(Expr { kind, span: start.start..self.previous_end() })

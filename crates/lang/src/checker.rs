@@ -55,6 +55,7 @@ pub enum TKind {
     Index(Box<TExpr>, Box<TExpr>),
     List(Vec<TExpr>),
     Repeat(Box<TExpr>, Box<TExpr>),
+    If(Box<TExpr>, Box<TExpr>, Box<TExpr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -506,6 +507,24 @@ impl Checker<'_> {
                 let count = self.value_of(count, &Type::Int)?;
                 (Type::List(Box::new(item.ty.clone())), TKind::Repeat(Box::new(item), Box::new(count)))
             }
+            ExprKind::If(condition, then, otherwise) => {
+                let condition = self.condition(condition)?;
+                let (then, otherwise) = match want {
+                    // Checked one by one, so that an error points at the wrong side.
+                    Some(want) => (self.value_of(then, want)?, self.value_of(otherwise, want)?),
+                    None => {
+                        let (mut left, mut right) = (self.value(then, None)?, self.value(otherwise, None)?);
+                        both_float(&mut left, &mut right);
+                        if left.ty != right.ty {
+                            let message = format!("the first side gives {}, but this is {}", left.ty, right.ty);
+                            let error = Error::new("type-mismatch", &otherwise.span, message);
+                            return Err(convert_hint(error, &right.ty, &left.ty));
+                        }
+                        (left, right)
+                    }
+                };
+                (then.ty.clone(), TKind::If(Box::new(condition), Box::new(then), Box::new(otherwise)))
+            }
         };
         Ok(TExpr { ty, kind, line })
     }
@@ -558,11 +577,7 @@ impl Checker<'_> {
 
     fn binary(&self, op: Op, mut left: TExpr, mut right: TExpr, span: &Span) -> Result<TExpr> {
         let symbol = op.symbol();
-        if left.ty == Type::Float {
-            literal_to_float(&mut right);
-        } else if right.ty == Type::Float {
-            literal_to_float(&mut left);
-        }
+        both_float(&mut left, &mut right);
         if left.ty != right.ty {
             let message = format!("`{symbol}` can't mix {} and {}", left.ty, right.ty);
             let error = Error::new("mixed-types", span, message);
@@ -709,11 +724,35 @@ fn join(parts: &mut impl Iterator<Item = TExpr>, count: usize, line: u32) -> TEx
 
 /// Only when the float is exactly the same number, which is always so up to 2 to the power of 53.
 fn literal_to_float(value: &mut TExpr) {
-    if let TKind::Int(n) = value.kind
-        && n as f64 as i128 == i128::from(n)
-    {
-        value.kind = TKind::Float(n as f64);
+    if fits_float(value) {
+        match &mut value.kind {
+            TKind::Int(n) => value.kind = TKind::Float(*n as f64),
+            TKind::If(_, then, otherwise) => {
+                literal_to_float(then);
+                literal_to_float(otherwise);
+            }
+            _ => {}
+        }
         value.ty = Type::Float;
+    }
+}
+
+/// An `if` fits only when both sides do: half of it must never change.
+fn fits_float(value: &TExpr) -> bool {
+    match &value.kind {
+        TKind::Int(n) => *n as f64 as i128 == i128::from(*n),
+        TKind::Float(_) => true,
+        TKind::If(_, then, otherwise) => fits_float(then) && fits_float(otherwise),
+        _ => false,
+    }
+}
+
+/// When one side is a float, a whole-number literal on the other side becomes one too.
+fn both_float(left: &mut TExpr, right: &mut TExpr) {
+    if left.ty == Type::Float {
+        literal_to_float(right);
+    } else if right.ty == Type::Float {
+        literal_to_float(left);
     }
 }
 

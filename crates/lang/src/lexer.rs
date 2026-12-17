@@ -115,6 +115,7 @@ impl Lexer<'_> {
             '&' => error.hint("use `and`"),
             '|' => error.hint("use `or`"),
             '!' => error.hint("use `not`"),
+            '?' => error.hint("choose between two values with `if a { b } else { c }`"),
             '\'' => error.hint("text uses double quotes: \"like this\""),
             _ => error,
         })

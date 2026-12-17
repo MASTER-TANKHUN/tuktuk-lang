@@ -80,6 +80,13 @@ pub const TOPICS: &[Topic] = &[
         right: "let name: text = \"a\"\nlet grid: [[int]] = [[1, 2], [3, 4]]",
     },
     Topic {
+        name: "missing-else",
+        tip: "add the other value: `if a { b } else { c }`",
+        why: "An `if` used as a value must give one whichever way the condition goes, so it needs `else`. An `if` on a line of its own does something instead, and may leave `else` out.",
+        wrong: "let age = 15\nlet price = if age < 12 { 10 }\nprint(price)",
+        right: "let age = 15\nlet price = if age < 12 { 10 } else { 20 }\nprint(price)",
+    },
+    Topic {
         name: "assign-in-condition",
         tip: "use `==` to compare",
         why: "A single `=` changes a variable. Two of them, `==`, ask whether two values are equal.",

@@ -98,6 +98,8 @@ pub enum ExprKind {
     List(Vec<Expr>),
     /// `[value; count]`
     Repeat(Box<Expr>, Box<Expr>),
+    /// `if condition { value } else { value }`
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 pub enum TextPart {

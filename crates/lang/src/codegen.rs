@@ -262,20 +262,18 @@ impl Generator<'_> {
     // Only speculate integer operations with a range proof or one exact failure
     // site. Everything else (especially calls, indexing and multi-line arithmetic)
     // stays on the normal, lazy path with its original source locations.
-    fn select_assignment(&mut self, cond: &TExpr, yes: &[TStmt], no: &[TStmt]) -> bool {
-        let [TStmt::Set(dst, a)] = yes else { return false };
-        let local = |e: &TExpr| matches!(e.kind, TKind::Local(x) if x == *dst);
+    fn select(&mut self, cond: &TExpr, a: &TExpr, b: &TExpr) -> Option<Value> {
         let leaf = |e: &TExpr| matches!(e.kind, TKind::Local(_) | TKind::Int(_));
+        let is = |e: &TExpr, local: usize| matches!(e.kind, TKind::Local(x) if x == local);
         if a.ty != Type::Int {
-            return false;
+            return None;
         }
-        let dst_var = self.vars[*dst];
-        if no.is_empty()
+        if let TKind::Local(old) = b.kind
             && let TKind::Binary(cmp, lhs, limit) = &cond.kind
-            && local(lhs)
+            && is(lhs, old)
             && let TKind::Int(k) = limit.kind
             && let TKind::Binary(op, x, amount) = &a.kind
-            && local(x)
+            && is(x, old)
             && let TKind::Int(d) = amount.kind
         {
             // x >= k and k >= 0 imply 0 <= x-k <= MAX.
@@ -283,25 +281,17 @@ impl Generator<'_> {
             let delta = match (cmp, op) {
                 (Op::GreaterEqual, Op::Sub) if k == d && k >= 0 => -d,
                 (Op::Less, Op::Add) if k == 0 && d >= 0 => d,
-                _ => return false,
+                _ => return None,
             };
             let flag = self.expr(cond);
-            let old = self.b.use_var(dst_var);
+            let old = self.expr(b);
             let new = self.b.ins().iadd_imm_s(old, delta);
-            let result = self.b.ins().select(flag, new, old);
-            self.b.def_var(dst_var, result);
-            return true;
-        }
-        let [TStmt::Set(other, b)] = no else { return false };
-        if dst != other {
-            return false;
+            return Some(self.b.ins().select(flag, new, old));
         }
         if leaf(a) && leaf(b) {
             let flag = self.expr(cond);
             let (left, right) = (self.expr(a), self.expr(b));
-            let result = self.b.ins().select(flag, left, right);
-            self.b.def_var(dst_var, result);
-            return true;
+            return Some(self.b.ins().select(flag, left, right));
         }
         // A parity test can select a signed half (even inputs only) or c*x+d.
         // The check on x is independent of the multiply. Only the selected arm
@@ -309,17 +299,18 @@ impl Generator<'_> {
         if let TKind::Binary(Op::Equal, rem, zero) = &cond.kind
             && matches!(zero.kind, TKind::Int(0))
             && let TKind::Binary(Op::Rem, n, two) = &rem.kind
-            && local(n) && matches!(two.kind, TKind::Int(2))
+            && let TKind::Local(old) = n.kind
+            && matches!(two.kind, TKind::Int(2))
             && let TKind::Binary(Op::Div, x, div) = &a.kind
-            && local(x) && matches!(div.kind, TKind::Int(2))
+            && is(x, old) && matches!(div.kind, TKind::Int(2))
             && let TKind::Binary(Op::Add, product, add) = &b.kind
             && let TKind::Int(d) = add.kind
             && let TKind::Binary(Op::Mul, factor, y) = &product.kind
-            && local(y)
+            && is(y, old)
             && let TKind::Int(c) = factor.kind
             && c > 1 && (0..=i64::MAX % c).contains(&d)
         {
-            let x = self.b.use_var(dst_var);
+            let x = self.expr(n);
             let bit = self.b.ins().band_imm_u(x, 1);
             let odd = self.b.ins().ireduce(types::I8, bit);
             let lower = i64::MIN / c;
@@ -336,11 +327,9 @@ impl Generator<'_> {
                 self.b.ins().imul_imm_s(x, c)
             };
             let sum = self.b.ins().iadd_imm_s(mul, d);
-            let result = self.b.ins().select(odd, sum, half);
-            self.b.def_var(dst_var, result);
-            return true;
+            return Some(self.b.ins().select(odd, sum, half));
         }
-        false
+        None
     }
 
     // Recognize only one flat update. No calls, writes to locals, or hidden
@@ -424,8 +413,18 @@ impl Generator<'_> {
                 self.call_or_value(expr);
             }
             TStmt::If(condition, then, otherwise) => {
-                if self.select_assignment(condition, then, otherwise) {
-                    return;
+                if let [TStmt::Set(local, a)] = &then[..] {
+                    let old = TExpr { ty: a.ty.clone(), kind: TKind::Local(*local), line: a.line };
+                    let b = match &otherwise[..] {
+                        [TStmt::Set(other, b)] if other == local => Some(b),
+                        // Keeping the old value is left to a branch when the new one is free.
+                        [] if matches!(a.kind, TKind::Binary(..)) => Some(&old),
+                        _ => None,
+                    };
+                    if let Some(value) = b.and_then(|b| self.select(condition, a, b)) {
+                        self.b.def_var(self.vars[*local], value);
+                        return;
+                    }
                 }
                 let [then_block, else_block, after] = [(); 3].map(|()| self.b.create_block());
                 self.br_cond(condition, then_block, else_block);
@@ -770,6 +769,21 @@ impl Generator<'_> {
                 let count = self.expr(count);
                 let line = self.int(expr.line.into());
                 return self.call_runtime(ctor, &[count, value, line]);
+            }
+            TKind::If(condition, then, otherwise) => {
+                if let Some(value) = self.select(condition, then, otherwise) {
+                    return Some(value);
+                }
+                let [then_block, else_block, done] = [(); 3].map(|()| self.b.create_block());
+                let result = self.b.append_block_param(done, machine_type(&expr.ty));
+                self.br_cond(condition, then_block, else_block);
+                for (block, side) in [(then_block, then), (else_block, otherwise)] {
+                    self.b.switch_to_block(block);
+                    let value = self.expr(side);
+                    self.b.ins().jump(done, &[BlockArg::Value(value)]);
+                }
+                self.b.switch_to_block(done);
+                result
             }
         })
     }

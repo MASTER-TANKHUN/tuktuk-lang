@@ -316,10 +316,8 @@ fn transform(a: [int], backwards: bool) {
       for j in start..start + half {
         let u = a[j]
         let v = a[j + half] * w % prime
-        let sum = u + v
-        let difference = u - v
-        a[j] = if sum >= prime { sum - prime } else { sum }
-        a[j + half] = if difference < 0 { difference + prime } else { difference }
+        a[j] = if u + v >= prime { u + v - prime } else { u + v }
+        a[j + half] = if u - v < 0 { u - v + prime } else { u - v }
         w = w * root % prime
       }
     }

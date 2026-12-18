@@ -311,12 +311,13 @@ impl Generator<'_> {
         if a.ty != Type::Int {
             return None;
         }
-        if let TKind::Local(old) = b.kind
-            && let TKind::Binary(cmp, lhs, limit) = &cond.kind
-            && is(lhs, old)
+        // `x` may be a calculation such as `u + v` (see `same`). The condition computes it first,
+        // and the chosen side would compute the same value again, so once is enough.
+        if let TKind::Binary(cmp, lhs, limit) = &cond.kind
+            && same(lhs, b)
             && let TKind::Int(k) = limit.kind
             && let TKind::Binary(op, x, amount) = &a.kind
-            && is(x, old)
+            && same(x, b)
             && let TKind::Int(d) = amount.kind
         {
             // x >= k and k >= 0 imply 0 <= x-k <= MAX.
@@ -326,8 +327,9 @@ impl Generator<'_> {
                 (Op::Less, Op::Add) if k == 0 && d >= 0 => d,
                 _ => return None,
             };
-            let flag = self.expr(cond);
             let old = self.expr(b);
+            let limit = self.int(k);
+            let flag = self.compare(*cmp, &Type::Int, old, limit);
             let new = self.b.ins().iadd_imm_s(old, delta);
             return Some(self.b.ins().select(flag, new, old));
         }
@@ -1226,6 +1228,20 @@ impl Generator<'_> {
                 self.b.ins().icmp(condition, l, r)
             }
         }
+    }
+}
+
+/// The same calculation, written the same way. Only kinds that give the same value each time and
+/// change nothing count, so never a call.
+fn same(a: &TExpr, b: &TExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (TKind::Local(x), TKind::Local(y)) => x == y,
+        (TKind::Int(x), TKind::Int(y)) => x == y,
+        (TKind::Negate(x), TKind::Negate(y)) => same(x, y),
+        (TKind::Field(x, f), TKind::Field(y, g)) => f == g && same(x, y),
+        (TKind::Binary(o, x, y), TKind::Binary(p, v, w)) => o == p && same(x, v) && same(y, w),
+        (TKind::Index(x, y), TKind::Index(v, w)) => same(x, v) && same(y, w),
+        _ => false,
     }
 }
 

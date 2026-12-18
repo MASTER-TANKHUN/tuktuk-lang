@@ -171,6 +171,12 @@ fn if_gives_a_value() {
     for value in ["if x >= 0 { x - -5 } else { x }", "if x >= 0 { x + 1 } else { x }", "if x % 2 == 0 { x / 2 } else { 3 * x + 1 }"] {
         fails(&format!("let x = 9223372036854775807\nprint({value})"), &["result-too-big", "app.tuk:2"]);
     }
+    // A calculation both the condition and a side use runs twice when it could do something,
+    // and stops on the line it is on.
+    prints("fn log(l: [int], n: int) -> int { push(l, n); return n }\nlet l: [int] = []\nlet xs = [5, 9]\nprint(if xs[0] + xs[1] >= 7 { xs[0] + xs[1] - 7 } else { xs[0] + xs[1] })\nprint(if log(l, 3) >= 2 { log(l, 3) - 2 } else { log(l, 3) })\nprint(if xs[0] - xs[1] < 0 { xs[0] - xs[1] + 7 } else { xs[0] - xs[1] })\nprint(l)", "7\n1\n3\n[3, 3]");
+    // Calculations that only look alike stay apart.
+    prints("let a = 5\nlet b = 9\nlet xs = [5, 9]\nlet ys = [1, 2]\nlet p = 1\nprint(if a + b >= 7 { a - b - 7 } else { a + b })\nprint(if a + b >= 7 { a + p - 7 } else { a + b })\nprint(if xs[1] >= 7 { ys[1] - 7 } else { xs[1] })\nprint(if xs[1] >= 7 { xs[0] - 7 } else { xs[1] })\nprint(if -a < 0 { -b + 7 } else { -a })", "-11\n-1\n-5\n-2\n-2");
+    fails("let big = 9223372036854775807\nprint(1)\nprint(if big + 1 >= 3 { big + 1 - 3 } else { big + 1 })", &["result-too-big", "app.tuk:3"]);
 }
 
 #[test]

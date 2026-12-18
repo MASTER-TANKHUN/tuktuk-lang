@@ -8,6 +8,10 @@
 #  6. จำนวนแบบของค่าโดยสารรวมเมื่อจับคู่ผู้โดยสาร (Number theoretic transform)
 #  7. สมดุลราคา 250 เขตพร้อมกัน (Gaussian elimination)
 
+const far = 1_000_000_000_000
+const hash_prime = 1_000_000_007
+const prime = 998_244_353
+
 # ตัวสุ่มที่ให้เลขชุดเดิมทุกครั้งและทุกภาษา
 fn random(seed: [int], limit: int) -> int {
   seed[0] = (seed[0] * 1103515245 + 12345) % 2147483648
@@ -54,7 +58,6 @@ fn add_road(first: [int], next: [int], to: [int], cost: [int], a: int, b: int, c
 }
 
 fn dijkstra(n: int, first: [int], next: [int], to: [int], cost: [int], start: int, heap: [int]) -> [int] {
-  let far = 1_000_000_000_000
   let dist = [far; n]
   let size = [0]
   dist[start] = 0
@@ -81,7 +84,6 @@ fn dijkstra(n: int, first: [int], next: [int], to: [int], cost: [int], start: in
 # ---- 2. ทริปที่สั้นที่สุด
 
 fn best_tour(k: int, d: [int]) -> int {
-  let far = 1_000_000_000_000
   let bit = [1; k + 1]
   for i in 0..k { bit[i + 1] = bit[i] * 2 }
   let sets = bit[k]
@@ -214,8 +216,7 @@ fn suffix_array(s: [int], letters: int) -> [int] {
     count[s[i]] += 1
   }
   for i in 1..kinds { count[i] += count[i - 1] }
-  for back in 1..n + 1 {
-    let i = n - back
+  for i in reverse 0..n {
     count[rank[i]] -= 1
     sorted[count[rank[i]]] = i
   }
@@ -236,8 +237,8 @@ fn suffix_array(s: [int], letters: int) -> [int] {
     for i in 0..kinds { count[i] = 0 }
     for i in 0..n { count[rank[i]] += 1 }
     for i in 1..kinds { count[i] += count[i - 1] }
-    for back in 1..n + 1 {
-      let i = second[n - back]
+    for back in reverse 0..n {
+      let i = second[back]
       count[rank[i]] -= 1
       sorted[count[rank[i]]] = i
     }
@@ -250,10 +251,8 @@ fn suffix_array(s: [int], letters: int) -> [int] {
     for i in 1..n {
       let a = sorted[i - 1]
       let b = sorted[i]
-      var a_next = -1
-      var b_next = -1
-      if a + width < n { a_next = old[a + width] }
-      if b + width < n { b_next = old[b + width] }
+      let a_next = if a + width < n { old[a + width] } else { -1 }
+      let b_next = if b + width < n { old[b + width] } else { -1 }
       if old[a] != old[b] or a_next != b_next { kinds += 1 }
       rank[b] = kinds - 1
     }
@@ -289,8 +288,8 @@ fn power(base: int, times: int) -> int {
   var b = base
   var t = times
   while t > 0 {
-    if t % 2 == 1 { result = result * b % 998244353 }
-    b = b * b % 998244353
+    if t % 2 == 1 { result = result * b % prime }
+    b = b * b % prime
     t /= 2
   }
   return result
@@ -298,41 +297,33 @@ fn power(base: int, times: int) -> int {
 
 fn transform(a: [int], backwards: bool) {
   let n = len(a)
-  let swap = [0; n]
+  let flip = [0; n]
   for i in 1..n {
-    swap[i] = swap[i / 2] / 2 + i % 2 * (n / 2)
-    if i < swap[i] {
-      let old = a[i]
-      a[i] = a[swap[i]]
-      a[swap[i]] = old
-    }
+    flip[i] = flip[i / 2] / 2 + i % 2 * (n / 2)
+    if i < flip[i] { swap(a, i, flip[i]) }
   }
   var size = 2
   while size <= n {
-    var root = power(3, 998244352 / size)
-    if backwards { root = power(root, 998244351) }
+    var root = power(3, (prime - 1) / size)
+    if backwards { root = power(root, prime - 2) }
     let half = size / 2
-    var start = 0
-    while start < n {
+    for start in 0..n step size {
       var w = 1
       for j in start..start + half {
         let u = a[j]
-        let v = a[j + half] * w % 998244353
-        var sum = u + v
-        if sum >= 998244353 { sum -= 998244353 }
-        var difference = u - v
-        if difference < 0 { difference += 998244353 }
-        a[j] = sum
-        a[j + half] = difference
-        w = w * root % 998244353
+        let v = a[j + half] * w % prime
+        let sum = u + v
+        let difference = u - v
+        a[j] = if sum >= prime { sum - prime } else { sum }
+        a[j + half] = if difference < 0 { difference + prime } else { difference }
+        w = w * root % prime
       }
-      start += size
     }
     size *= 2
   }
   if backwards {
-    let scale = power(n, 998244351)
-    for i in 0..n { a[i] = a[i] * scale % 998244353 }
+    let scale = power(n, prime - 2)
+    for i in 0..n { a[i] = a[i] * scale % prime }
   }
 }
 
@@ -342,33 +333,21 @@ fn solve(n: int, m: [float], b: [float]) {
   for column in 0..n {
     var pivot = column
     for row in column + 1..n {
-      if size_of(m[row * n + column]) > size_of(m[pivot * n + column]) { pivot = row }
+      if abs(m[row * n + column]) > abs(m[pivot * n + column]) { pivot = row }
     }
-    for j in 0..n {
-      let old = m[column * n + j]
-      m[column * n + j] = m[pivot * n + j]
-      m[pivot * n + j] = old
-    }
-    let old = b[column]
-    b[column] = b[pivot]
-    b[pivot] = old
+    for j in 0..n { swap(m, column * n + j, pivot * n + j) }
+    swap(b, column, pivot)
     for row in column + 1..n {
       let f = m[row * n + column] / m[column * n + column]
       for j in column..n { m[row * n + j] -= f * m[column * n + j] }
       b[row] -= f * b[column]
     }
   }
-  for back in 1..n + 1 {
-    let row = n - back
+  for row in reverse 0..n {
     var sum = b[row]
     for j in row + 1..n { sum -= m[row * n + j] * b[j] }
     b[row] = sum / m[row * n + row]
   }
-}
-
-fn size_of(x: float) -> float {
-  if x < 0 { return -x }
-  return x
 }
 
 # ---- รันทั้งเมือง
@@ -383,12 +362,8 @@ let next: [int] = []
 let to: [int] = []
 let cost: [int] = []
 for i in 1..crossings + roads {
-  var a = i - 1
-  var b = i
-  if i >= crossings {
-    a = random(seed, crossings)
-    b = random(seed, crossings)
-  }
+  let a = if i >= crossings { random(seed, crossings) } else { i - 1 }
+  let b = if i >= crossings { random(seed, crossings) } else { i }
   let c = 1 + random(seed, 1000)
   add_road(first, next, to, cost, a, b, c)
   add_road(first, next, to, cost, b, a, c)
@@ -402,7 +377,7 @@ var all = 0
 for i in 0..k {
   let dist = dijkstra(crossings, first, next, to, cost, stops[i], heap)
   for j in 0..k { between[i * k + j] = dist[stops[j]] }
-  for x in dist { all = (all * 31 + x) % 1_000_000_007 }
+  for x in dist { all = (all * 31 + x) % hash_prime }
 }
 print("1 shortest paths {all}")
 print("time 1 {clock() - t}")
@@ -444,7 +419,7 @@ for i in 0..100_000 {
   jam_add(top, added, 1, 0, streets, min(a, b), max(a, b) + 1, 1 + random(seed, 100))
   a = random(seed, streets)
   b = random(seed, streets)
-  jams = (jams * 31 + jam_max(top, added, 1, 0, streets, min(a, b), max(a, b) + 1)) % 1_000_000_007
+  jams = (jams * 31 + jam_max(top, added, 1, 0, streets, min(a, b), max(a, b) + 1)) % hash_prime
 }
 print("4 traffic jams {jams}")
 print("time 4 {clock() - t}")
@@ -456,7 +431,7 @@ for i in 0..trips { history[i] = random(seed, 1000) / 250 }
 for i in 0..5_000 { history[70_000 + i] = history[20_000 + i] }
 let sorted = suffix_array(history, 4)
 var order = 0
-for x in sorted { order = (order * 31 + x) % 1_000_000_007 }
+for x in sorted { order = (order * 31 + x) % hash_prime }
 print("5 longest repeat {longest_repeat(history, sorted)} {order}")
 print("time 5 {clock() - t}")
 
@@ -465,12 +440,12 @@ let fares = 60_000
 let ways = [0; 131_072]
 for i in 0..fares { ways[i] = random(seed, 1000) }
 var by_hand = 0
-for i in 0..fares { by_hand = (by_hand + ways[i] * ways[fares - 1 - i]) % 998244353 }
+for i in 0..fares { by_hand = (by_hand + ways[i] * ways[fares - 1 - i]) % prime }
 transform(ways, false)
-for i in 0..len(ways) { ways[i] = ways[i] * ways[i] % 998244353 }
+for i in 0..len(ways) { ways[i] = ways[i] * ways[i] % prime }
 transform(ways, true)
 var mixed = 0
-for x in ways { mixed = (mixed * 31 + x) % 1_000_000_007 }
+for x in ways { mixed = (mixed * 31 + x) % hash_prime }
 print("6 fares {mixed} {ways[fares - 1] == by_hand}")
 print("time 6 {clock() - t}")
 

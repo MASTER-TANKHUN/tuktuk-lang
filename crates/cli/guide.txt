@@ -1,7 +1,7 @@
 # Tuktuk in one page
 
-Everything the language has today. Nothing else exists yet: no structs, maps, modules, files,
-network, exceptions or classes. Every example here is run by the tests.
+Everything the language has today. Nothing else exists yet: no maps, modules, files, network,
+exceptions or classes. Every example here is run by the tests.
 
 ## Rules to remember
 
@@ -15,6 +15,7 @@ network, exceptions or classes. Every example here is run by the tests.
 - Functions can't see variables outside them, only `const`. Pass what they need.
 - Lists start at index 0. Ranges don't include their end.
 - Lists are shared, not copied: a function that changes a list changes the caller's list.
+- A struct is copied: `let b = a` and passing it to a function give their own copy.
 - `for x in list` visits the items the list had when the loop started, also if the loop adds more.
   Items that `pop` takes out before their turn aren't visited.
 
@@ -243,6 +244,45 @@ print(grid)
 [[0, 0, 0], [0, 0, 5]]
 ```
 
+## Structs
+
+A struct gives a name to several values that belong together. It is defined outside any
+function, and each field has a name and a type. A new one is made with every field named, in
+any order. A field holds an int, float, bool, text or list.
+
+```tuktuk
+struct Road { to: int, cost: int }
+
+fn cheaper(road: Road, off: int) -> Road {
+  return Road(to: road.to, cost: road.cost - off)
+}
+
+var road = Road(to: 2, cost: 50)
+let saved = road
+road.cost = 40
+print(road)
+print(saved.cost)
+print(cheaper(road, 5))
+
+let roads: [Road] = []
+push(roads, Road(cost: 7, to: 1))
+push(roads, road)
+roads[0].cost += 1
+for r in roads { print("to {r.to} for {r.cost}") }
+```
+
+```output
+Road(to: 2, cost: 40)
+50
+Road(to: 2, cost: 35)
+to 1 for 8
+to 2 for 40
+```
+
+A struct is a value: `let saved = road` keeps its own copy, so changing `road` later leaves
+`saved` as it was. A list of structs keeps them next to each other in memory. `==` doesn't
+compare whole structs; compare the fields that matter.
+
 ## Built-in functions
 
 | Function | Gives |
@@ -294,6 +334,7 @@ print(stack)
 | `range(9, -1, -1)` | `reverse 0..10` |
 | `xs.append(v)`, `xs.length` | `push(xs, v)`, `len(xs)` |
 | `a[i], a[j] = a[j], a[i]` | `swap(a, i, j)` |
+| `class`, `type Road struct`, `{ to: 1 }` | `struct Road { to: int }` and `Road(to: 1)` |
 | `string`, `str`, `boolean`, `List<int>` | `text`, `text`, `bool`, `[int]` |
 | `#define N 5`, `static final`, a global variable | `const n = 5` outside any function |
 | `null`, `None` | Doesn't exist |

@@ -6,7 +6,6 @@
 //! shortcut: lists and long texts accumulate during a run. They must be freed before Tuktuk
 //! can run anything that stays open, such as a server.
 
-use crate::ast::Type;
 use crate::error::json_text;
 use crate::topics::topic;
 use std::fmt::Write as _;
@@ -124,7 +123,7 @@ pub fn flush() {
 }
 
 pub extern "C" fn print(value: i64, tag: i64) {
-    if tag == tag_of(&Type::Text) {
+    if tag == TEXT {
         with_text(value, write_out);
     } else {
         let mut out = String::new();
@@ -133,15 +132,22 @@ pub extern "C" fn print(value: i64, tag: i64) {
     }
 }
 
-/// A type as a number: how many lists deep, then what is inside.
-pub fn tag_of(ty: &Type) -> i64 {
-    match ty {
-        Type::Int | Type::Nothing => 0,
-        Type::Float => 1,
-        Type::Bool => 2,
-        Type::Text => 3,
-        Type::List(item) => 4 + tag_of(item),
-    }
+/// A type as a number: int 0, float 1, bool 2, text 3, the structs from `STRUCT` on, and
+/// `LIST` more for each list around it. A struct's value is the address of its fields.
+pub const TEXT: i64 = 3;
+pub const STRUCT: i64 = 4;
+pub const LIST: i64 = 1 << 32;
+
+/// Each struct's name, and the name and tag of each field.
+type Shape = (String, Vec<(String, i64)>);
+
+thread_local! {
+    static SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Before the program runs, on the thread that runs it.
+pub fn define_structs(shapes: Vec<Shape>) {
+    SHAPES.set(shapes);
 }
 
 fn show(out: &mut String, value: i64, tag: i64, inside_list: bool) {
@@ -151,10 +157,39 @@ fn show(out: &mut String, value: i64, tag: i64, inside_list: bool) {
         2 => write!(out, "{}", value != 0),
         3 if inside_list => with_text(value, |s| out.write_str(&json_text(s))),
         3 => with_text(value, |s| out.write_str(s)),
-        // tag 6 is exactly [bool]. Outer lists still contain 64-bit pointers.
-        6 => show_list::<u8>(out, value, 2),
-        _ => show_list::<i64>(out, value, tag - 4),
+        // A struct's fields, each eight bytes.
+        STRUCT..LIST => SHAPES.with_borrow(|shapes| {
+            let (name, fields) = &shapes[(tag - STRUCT) as usize];
+            out.push_str(name);
+            out.push('(');
+            for (i, (field, field_tag)) in fields.iter().enumerate() {
+                let _ = write!(out, "{}{field}: ", if i > 0 { ", " } else { "" });
+                // SAFETY: codegen passes the address of exactly this struct's fields.
+                show(out, unsafe { *(value as *const i64).add(i) }, *field_tag, true);
+            }
+            out.write_char(')')
+        }),
+        // Exactly [bool]. Outer lists still contain 64-bit pointers.
+        _ if tag == LIST + 2 => show_list::<u8>(out, value, 2),
+        _ if tag - LIST >= STRUCT && tag - LIST < LIST => show_rows(out, value, tag - LIST),
+        _ => show_list::<i64>(out, value, tag - LIST),
     };
+}
+
+fn show_rows(out: &mut String, value: i64, tag: i64) -> std::fmt::Result {
+    let width = SHAPES.with_borrow(|shapes| shapes[(tag - STRUCT) as usize].1.len());
+    // SAFETY: the tag says this is a list of these structs, each `width` words.
+    let list = unsafe { &*(value as *const List<i64>) };
+    out.push('[');
+    for i in 0..list.len {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        // SAFETY: item i is inside the list.
+        show(out, unsafe { list.items.add(i * width) } as i64, tag, true);
+    }
+    out.push(']');
+    Ok(())
 }
 
 fn show_list<T: Item>(out: &mut String, value: i64, tag: i64) -> std::fmt::Result {
@@ -332,6 +367,70 @@ pub extern "C" fn push<T: Item>(target: i64, value: i64, line: i64) {
         }
         items.push(T::unpack(value));
         list.store(items);
+    }
+}
+
+// A list of structs keeps `width` words for each item, so its length and capacity count items
+// while the memory holds words. It has its own exact layouts instead of a Vec.
+fn resize_rows(list: &mut List<i64>, capacity: usize, width: usize, wanted: i64, line: i64) {
+    let layout = |items: usize| items.checked_mul(width).and_then(|words| std::alloc::Layout::array::<i64>(words).ok());
+    let Some(new) = layout(capacity) else {
+        fail(Failure::ListSize as i64, line, wanted, 0);
+        unreachable!("fail ends the process");
+    };
+    // SAFETY: the old layout is the one it was made with, and both have a size above zero.
+    let items = unsafe {
+        if list.capacity == 0 {
+            std::alloc::alloc(new)
+        } else {
+            std::alloc::realloc(list.items.cast(), layout(list.capacity).expect("it fit before"), new.size())
+        }
+    };
+    if items.is_null() {
+        fail(Failure::ListSize as i64, line, wanted, 0);
+    }
+    list.items = items.cast();
+    list.capacity = capacity;
+}
+
+/// `fill` is the address of one struct to copy into every item, or 0 to leave them for the caller.
+pub extern "C" fn new_rows(len: i64, fill: i64, width: i64, line: i64) -> i64 {
+    let width = width as usize;
+    let mut list = Box::new(List::<i64> { items: std::ptr::null_mut(), len: 0, capacity: 0 });
+    let Ok(count) = usize::try_from(len) else {
+        fail(Failure::ListSize as i64, line, len, 0);
+        unreachable!("fail ends the process");
+    };
+    if count > 0 {
+        resize_rows(&mut list, count, width, len, line);
+        // SAFETY: the memory was just made for `count` items of `width` words. `fill` points at one.
+        unsafe {
+            for i in 0..count {
+                if fill == 0 {
+                    std::ptr::write_bytes(list.items.add(i * width), 0, width);
+                } else {
+                    std::ptr::copy_nonoverlapping(fill as *const i64, list.items.add(i * width), width);
+                }
+            }
+        }
+    }
+    list.len = count;
+    Box::into_raw(list) as i64
+}
+
+/// Only for a full list: compiled code writes the item itself while there is room.
+pub extern "C" fn push_row(target: i64, value: i64, width: i64, line: i64) {
+    let width = width as usize;
+    // SAFETY: the checker made sure this is a list of structs `width` words wide, and `value`
+    // points at one of them.
+    unsafe {
+        let list = &mut *(target as *mut List<i64>);
+        if list.len == list.capacity {
+            let capacity = list.capacity.saturating_mul(2).max(4);
+            resize_rows(list, capacity, width, (list.len as i64).saturating_add(1), line);
+        }
+        std::ptr::copy_nonoverlapping(value as *const i64, list.items.add(list.len * width), width);
+        list.len += 1;
     }
 }
 

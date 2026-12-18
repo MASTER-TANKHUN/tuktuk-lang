@@ -12,6 +12,8 @@ pub enum Type {
     Bool,
     Text,
     List(Box<Type>),
+    /// Named by a `struct` somewhere in the file.
+    Struct(String),
     /// What a function without `->` gives back.
     Nothing,
 }
@@ -24,6 +26,7 @@ impl fmt::Display for Type {
             Type::Bool => f.write_str("bool"),
             Type::Text => f.write_str("text"),
             Type::List(item) => write!(f, "[{item}]"),
+            Type::Struct(name) => f.write_str(name),
             Type::Nothing => f.write_str("nothing"),
         }
     }
@@ -95,6 +98,10 @@ pub enum ExprKind {
     Binary(Op, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    /// `value.field`
+    Field(Box<Expr>, String),
+    /// `field: value`, only among the values of a call.
+    Named(String, Box<Expr>),
     List(Vec<Expr>),
     /// `[value; count]`
     Repeat(Box<Expr>, Box<Expr>),
@@ -150,7 +157,15 @@ pub struct Const {
     pub value: Expr,
 }
 
+/// `struct Name { field: type, ... }`
+pub struct StructDef {
+    pub name: String,
+    pub span: Span,
+    pub fields: Vec<Param>,
+}
+
 pub struct Program {
+    pub structs: Vec<StructDef>,
     pub consts: Vec<Const>,
     pub functions: Vec<Function>,
     /// Statements outside any function, in order.

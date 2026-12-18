@@ -290,6 +290,59 @@ fn swap_exchanges_two_items() {
 }
 
 #[test]
+fn structs_hold_named_fields_and_are_copied() {
+    let road = "struct Road { to: int, cost: float, open: bool, name: text }\n";
+    // Fields in any order, run in the order written. A struct passed or stored is a copy.
+    prints(&format!("{road}fn log(l: [int], n: int) -> int {{ push(l, n); return n }}\nlet l: [int] = []\nvar a = Road(name: \"long name here\", cost: 1, to: log(l, 2), open: log(l, 1) == 1)\nlet b = a\na.cost += 0.5\na.to = 9\nprint(a)\nprint(b)\nprint(\"{{l}} {{b.name}} {{a.cost * 2}}\")"),
+        "Road(to: 9, cost: 1.5, open: true, name: \"long name here\")\nRoad(to: 2, cost: 1.0, open: true, name: \"long name here\")\n[2, 1] long name here 3.0");
+    // A function can take and give back structs, also recursively, and a type can be used above its struct.
+    prints("fn far(v: V, n: int) -> V {\n  if n == 0 { return v }\n  return far(V(x: v.x + 1, y: v.y, z: v.z * 2), n - 1)\n}\nstruct V { x: int, y: int, z: int }\nfn change(v: V) -> int { var w = v; w.x = 100; return w.x }\nlet v = V(x: 0, y: 5, z: 1)\nprint(far(v, 10))\nprint(change(v))\nprint(v.x)\nprint(far(v, 3).z)", "V(x: 10, y: 5, z: 1024)\n100\n0\n8");
+    prints("struct P { x: int }\nlet a = P(x: 1)\nlet b = P(x: 2)\nvar p = if a.x > b.x { a } else { b }\nprint(p)\np = if true { P(x: 7) } else { a }\nprint(\"{p} {a} {b}\")", "P(x: 2)\nP(x: 7) P(x: 1) P(x: 2)");
+}
+
+#[test]
+fn lists_of_structs() {
+    let v = "struct V { x: int, y: int, z: int }\nstruct F { on: bool }\n";
+    prints(&format!("{v}let vs: [V] = []\nfor i in 0..1000 {{ push(vs, V(x: i, y: -i, z: 2 * i)) }}\nvar sum = 0\nfor w in vs {{ sum += w.x + w.y + w.z }}\nvs[3].y += 10\nlet kept = vs[3]\nvs[3].y = 0\nswap(vs, 0, 999)\nprint(\"{{sum}} {{len(vs)}} {{kept}} {{vs[3]}} {{pop(vs)}} {{vs[0]}} {{len(vs)}}\")"),
+        "999000 1000 V(x: 3, y: 7, z: 6) V(x: 3, y: 0, z: 6) V(x: 0, y: 0, z: 0) V(x: 999, y: -999, z: 1998) 999");
+    prints(&format!("{v}let fs = [F(on: true), F(on: false)]\nfs[1].on = not fs[1].on\nlet many = [V(x: 1, y: 2, z: 3); 3]\nmany[1].x = 9\nlet rows: [[V]] = []\npush(rows, many)\nprint(\"{{fs}} {{many}} {{rows[0][1].x}}\")"),
+        "[F(on: true), F(on: true)] [V(x: 1, y: 2, z: 3), V(x: 9, y: 2, z: 3), V(x: 1, y: 2, z: 3)] 9");
+    prints("struct Place { name: text, near: [Place] }\nlet home = Place(name: \"home\", near: [Place(name: \"shop\", near: [])])\npush(home.near, Place(name: \"park\", near: []))\nprint(home)", "Place(name: \"home\", near: [Place(name: \"shop\", near: []), Place(name: \"park\", near: [])])");
+    // One field straight from an item, and a bool kept as a whole word in memory that held -1 before.
+    prints(&format!("{v}let vs = [V(x: 1, y: 2, z: 3), V(x: 4, y: 5, z: 6)]\nprint(vs[1].z - vs[0].y)\nlet junk: [int] = []\nfor i in 0..100000 {{ push(junk, -1) }}\nlet fs: [F] = []\nfor i in 0..20000 {{ push(fs, F(on: false)) }}\nprint(len(str(fs)))"), "4\n280000");
+    fails(&format!("{v}let vs = [V(x: 1, y: 2, z: 3)]\nprint(1)\nvs[1].x = 5"), &["index 1", "app.tuk:5"]);
+    fails(&format!("{v}let vs: [V] = []\nprint(vs[0].z)"), &["index 0", "app.tuk:4"]);
+    fails(&format!("{v}let vs: [V] = []\nlet w = pop(vs)"), &["pop-empty", "app.tuk:4"]);
+}
+
+#[test]
+fn structs_that_are_written_wrong() {
+    let p = "struct P { x: int, y: int }\n";
+    fails(&format!("{p}let a = P(x: 1, y: 2)\nprint(a.z)"), &["unknown-field", "`P` has no field `z`", "app.tuk:3:7"]);
+    fails(&format!("{p}let a = P(x: 1, z: 2)"), &["unknown-field", "did you mean `x`?", "app.tuk:2:17"]);
+    fails(&format!("{p}let a = P(x: 1)"), &["missing-field", "needs a value for `y`", "P(x: ..., y: ...)"]);
+    fails(&format!("{p}let a = P(1, 2)"), &["missing-field", "no field name", "app.tuk:2:11"]);
+    fails(&format!("{p}let a = P(x: 1, y: 2, x: 3)"), &["already-defined", "given twice"]);
+    fails(&format!("{p}let a = P(x: 1, y: 2)\na.x = 3"), &["cannot-change", "var a"]);
+    fails(&format!("{p}fn f(a: P) {{ a.x = 3 }}"), &["cannot-change", "var other = a"]);
+    fails(&format!("{p}let a = P(x: 1, y: 2)\nprint(a == a)"), &["wrong-operator", "a.cost == b.cost"]);
+    fails(&format!("{p}var a = P(x: 1, y: 2)\na.x = 1.5"), &["type-mismatch"]);
+    fails(&format!("{p}let xs = [P(x: 1, y: 2)]\nprint(xs.x)"), &["unknown-field", "pick an item first"]);
+    fails("print(5.x)", &["unknown-field", "int has no fields"]);
+    fails("let n = 5\nprint(n.x)", &["unknown-field", "int has no fields"]);
+    fails("fn f(a: int) -> int { return a }\nprint(f(a: 1))", &["syntax", "`a:` only goes before"]);
+    fails("struct P { x: int, x: int }", &["already-defined", "already has a field `x`"]);
+    fails("struct P { x: int }\nstruct P { y: int }", &["already-defined", "app.tuk:2:8"]);
+    fails("struct P { x: int }\nfn P() { }", &["already-defined"]);
+    fails("struct P { x: int }\nstruct Q { p: P }", &["nested-struct", "[P]"]);
+    fails("struct P { x: P }", &["nested-struct"]);
+    fails("fn f() {\n  struct P { x: int }\n}", &["struct-in-block", "app.tuk:2:3"]);
+    fails("struct P { }", &["syntax", "at least one field"]);
+    fails("struct P { x: int y: int }", &["syntax", "between fields"]);
+    fails("let a: Pointt = 1\nstruct Point { x: int }", &["unknown-type", "the structs"]);
+}
+
+#[test]
 fn min_max_and_abs() {
     let low = "let low = -9223372036854775807 - 1\n";
     prints(&format!("{low}print(\"{{min(2, -3)}} {{max(2, -3)}} {{min(low, 5)}} {{max(low, 5)}} {{min(4, 4)}} {{abs(-7)}} {{abs(7)}} {{abs(0)}} {{abs(low + 1)}}\")"), "-3 2 -9223372036854775808 5 4 7 7 0 9223372036854775807");

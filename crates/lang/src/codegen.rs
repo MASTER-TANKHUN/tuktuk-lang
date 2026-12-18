@@ -1,7 +1,7 @@
 //! Typed tree to native code, through Cranelift.
 
 use crate::ast::{Op, Type};
-use crate::checker::{Builtin, TExpr, TFunction, TKind, TProgram, TStmt};
+use crate::checker::{Builtin, TExpr, TFunction, TKind, TProgram, TStmt, TStruct};
 use crate::runtime::{self, Failure};
 use cranelift::codegen::ir::{AliasRegion, AliasRegionData, BlockArg, MemFlagsData};
 use cranelift::codegen::inline::{Inline, InlineCommand};
@@ -46,7 +46,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 13] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 15] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
@@ -57,6 +57,8 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         ("new_bytes", runtime::new_list::<u8> as *const u8, &[i, i, i], Some(i)),
         ("push", runtime::push::<i64> as *const u8, &[i, i, i], None),
         ("push_byte", runtime::push::<u8> as *const u8, &[i, i, i], None),
+        ("new_rows", runtime::new_rows as *const u8, &[i, i, i, i], Some(i)),
+        ("push_row", runtime::push_row as *const u8, &[i, i, i, i], None),
         ("update_row", runtime::update_row as *const u8, &[i, i, i, i, i, i, types::F64, i], Some(i)),
         ("reset_buffer", runtime::reset_buffer as *const u8, &[i, i, i, i], Some(i)),
         ("clock", runtime::clock as *const u8, &[], Some(types::F64)),
@@ -80,10 +82,15 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         let id = module.declare_function("profile_switch", Linkage::Import, &sig).expect("declared once");
         runtime_ids.insert("profile_switch", id);
     }
+    let structs: Shapes = program.structs.iter().enumerate().map(|(id, s)| (s.name.as_str(), (id, s))).collect();
+    let tags = |s: &TStruct| s.fields.iter().map(|(name, ty)| (name.clone(), tag(ty, &structs))).collect();
+    runtime::define_structs(program.structs.iter().map(|s| (s.name.clone(), tags(s))).collect());
     let declare = |(index, function): (usize, &TFunction)| {
-        let params = function.locals[..function.params].iter().map(machine_type);
-        let returns = (function.returns != Type::Nothing).then(|| machine_type(&function.returns));
-        let signature = signature(&module, params, returns);
+        // A struct comes back through memory the caller provides, given as the first parameter.
+        let out = matches!(function.returns, Type::Struct(_)).then_some(i);
+        let params = function.locals[..function.params].iter().flat_map(|ty| words(ty, &structs));
+        let returns = (function.returns != Type::Nothing && out.is_none()).then(|| machine_type(&function.returns));
+        let signature = signature(&module, out.into_iter().chain(params), returns);
         (format!("user{index}"), signature)
     };
     let signatures: Vec<_> = program.functions.iter().enumerate().map(declare).collect();
@@ -104,8 +111,11 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             builder.func.dfg.alias_regions.insert(data)
         };
         let (headers, items) = (region(1, "list header"), region(2, "list items"));
+        let vars = function.locals.iter().map(|ty| words(ty, &structs).into_iter().map(|t| builder.declare_var(t)).collect());
         let mut generator = Generator {
-            vars: function.locals.iter().map(|ty| builder.declare_var(machine_type(ty))).collect(),
+            vars: vars.collect(),
+            structs: &structs,
+            out: None,
             b: builder,
             module: &mut module,
             runtime: &runtime_ids,
@@ -182,13 +192,39 @@ fn machine_type(ty: &Type) -> types::Type {
     }
 }
 
+/// Each struct by name, with its number and fields.
+type Shapes<'a> = HashMap<&'a str, (usize, &'a TStruct)>;
+
+/// The machine values that hold one value of this type: one for each field of a struct.
+fn words(ty: &Type, structs: &Shapes) -> Vec<types::Type> {
+    match ty {
+        Type::Struct(name) => structs[name.as_str()].1.fields.iter().map(|(_, ty)| machine_type(ty)).collect(),
+        _ => vec![machine_type(ty)],
+    }
+}
+
+fn tag(ty: &Type, structs: &Shapes) -> i64 {
+    match ty {
+        Type::Int | Type::Nothing => 0,
+        Type::Float => 1,
+        Type::Bool => 2,
+        Type::Text => runtime::TEXT,
+        Type::Struct(name) => runtime::STRUCT + structs[name.as_str()].0 as i64,
+        Type::List(item) => runtime::LIST + tag(item, structs),
+    }
+}
+
 struct Generator<'a> {
     b: FunctionBuilder<'a>,
     module: &'a mut JITModule,
     runtime: &'a HashMap<&'static str, FuncId>,
     functions: &'a [FuncId],
     profile_caller: Option<usize>,
-    vars: Vec<Variable>,
+    /// One for each word of each local.
+    vars: Vec<Vec<Variable>>,
+    structs: &'a Shapes<'a>,
+    /// Where a function that returns a struct writes it.
+    out: Option<Value>,
     scratch: &'a std::collections::HashSet<usize>,
     /// Some function in the program calls `pop`.
     pops: bool,
@@ -210,9 +246,12 @@ impl Generator<'_> {
         let too_deep = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, stack, lowest_stack as i64);
         self.fail_if(too_deep, Failure::Recursion, function.line, None);
 
-        for index in 0..function.params {
-            let value = self.b.block_params(entry)[index];
-            self.b.def_var(self.vars[index], value);
+        let mut params = self.b.block_params(entry).to_vec().into_iter();
+        if matches!(function.returns, Type::Struct(_)) {
+            self.out = params.next();
+        }
+        for (var, value) in self.vars[..function.params].concat().into_iter().zip(params) {
+            self.b.def_var(var, value);
         }
         self.block(&function.body);
         if function.returns == Type::Nothing {
@@ -340,7 +379,7 @@ impl Generator<'_> {
     // effects can occur in the addresses. A failed proof takes the original
     // checked loop, including its partial writes and first error location.
     fn row_loop(&mut self, j: usize, from: Value, to: Value, body: &[TStmt]) -> Option<Block> {
-        let [TStmt::SetItem { list, index, op: Some(op @ (Op::Add | Op::Sub)), value, .. }] = body else {
+        let [TStmt::SetItem { list, index, field: None, op: Some(op @ (Op::Add | Op::Sub)), value, .. }] = body else {
             return None;
         };
         let TKind::Local(dst) = list.kind else { return None };
@@ -356,8 +395,8 @@ impl Generator<'_> {
         let done = self.b.create_block();
         let a = self.row_offset(a, slow);
         let b = self.row_offset(b, slow);
-        let dst = self.b.use_var(self.vars[dst]);
-        let src = self.b.use_var(self.vars[src]);
+        let dst = self.b.use_var(self.var(dst));
+        let src = self.b.use_var(self.var(src));
         let factor = self.expr(factor);
         let sub = self.int(i64::from(*op == Op::Sub));
         let ok = self.call_runtime("update_row", &[dst, src, a, b, from, to, factor, sub]).expect("returns a flag");
@@ -382,6 +421,12 @@ impl Generator<'_> {
 
     fn statement(&mut self, stmt: &TStmt) {
         match stmt {
+            TStmt::Set(local, value) if self.fields(&value.ty).is_some() => {
+                let values = self.values(value);
+                for (var, value) in self.vars[*local].clone().into_iter().zip(values) {
+                    self.b.def_var(var, value);
+                }
+            }
             TStmt::Set(local, value) => {
                 let value = if let TKind::Repeat(item, count) = &value.kind && self.scratch.contains(local) {
                     // Create the slot at compile time, but do every evaluation,
@@ -394,24 +439,36 @@ impl Generator<'_> {
                 } else {
                     self.expr(value)
                 };
-                self.b.def_var(self.vars[*local], value);
+                self.b.def_var(self.var(*local), value);
             }
-            TStmt::SetItem { list, index, op, value, line } => {
+            TStmt::SetField { local, field, value } => {
+                let value = self.expr(value);
+                self.b.def_var(self.vars[*local][*field], value);
+            }
+            TStmt::SetItem { list, index, field, op, value, line } => {
+                let item = self.item_type(list);
                 let list = self.expr(list);
                 let index = self.expr(index);
                 let ty = &value.ty;
-                let value = self.expr(value);
+                let values = self.values(value);
                 // The value may have grown the list, so only look at the list now.
-                let address = self.item_address(list, index, ty, *line);
-                let value = match op {
-                    None => value,
+                let address = self.item_address(list, index, &item, *line);
+                let offset = field.map_or(0, |field| 8 * field as i32);
+                let values = match op {
+                    None => values,
                     Some(op) => {
-                        let current = self.load_item(address, ty);
-                        self.binary(*op, ty, current, value, *line, None)
+                        let current = self.load_at(address, offset, ty);
+                        vec![self.binary(*op, ty, current, values[0], *line, None)]
                     }
                 };
-                let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
-                self.b.ins().store(flags, value, address, 0);
+                match (self.fields(&item), field) {
+                    (Some(fields), None) => self.store_fields(address, 0, &values, &fields),
+                    (Some(fields), Some(field)) => self.store_fields(address, offset, &values, &fields[*field..=*field]),
+                    _ => {
+                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                        self.b.ins().store(flags, values[0], address, 0);
+                    }
+                }
             }
             TStmt::Expr(expr) => {
                 self.call_or_value(expr);
@@ -426,7 +483,7 @@ impl Generator<'_> {
                         _ => None,
                     };
                     if let Some(value) = b.and_then(|b| self.select(condition, a, b)) {
-                        self.b.def_var(self.vars[*local], value);
+                        self.b.def_var(self.var(*local), value);
                         return;
                     }
                 }
@@ -446,7 +503,7 @@ impl Generator<'_> {
                 let from = self.expr(from);
                 let to = self.expr(to);
                 let done = self.row_loop(*local, from, to, body);
-                let var = self.vars[*local];
+                let var = self.var(*local);
                 self.b.def_var(var, from);
                 self.loop_with(
                     |g, yes, no| {
@@ -476,7 +533,7 @@ impl Generator<'_> {
                     }
                     None => self.int(1),
                 };
-                let var = self.vars[*local];
+                let var = self.var(*local);
                 let done = self.b.create_block();
                 if *reverse {
                     let some = self.b.create_block();
@@ -529,7 +586,8 @@ impl Generator<'_> {
                 let index = self.b.declare_var(types::I64);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.b.def_var(index, zero);
-                let item = self.vars[*local];
+                let item = self.vars[*local].clone();
+                let fields = self.fields(ty);
                 self.loop_with(
                     |g, yes, no| {
                         let i = g.b.use_var(index);
@@ -544,8 +602,13 @@ impl Generator<'_> {
                     |g| {
                         let i = g.b.use_var(index);
                         let address = g.unchecked_address(list, i, ty);
-                        let value = g.load_item(address, ty);
-                        g.b.def_var(item, value);
+                        let values = match &fields {
+                            Some(fields) => g.load_fields(address, fields),
+                            None => vec![g.load_item(address, ty)],
+                        };
+                        for (var, value) in item.iter().zip(values) {
+                            g.b.def_var(*var, value);
+                        }
                     },
                     |g, _| g.add_one(index),
                     body,
@@ -553,6 +616,13 @@ impl Generator<'_> {
             }
             TStmt::Return(value) => {
                 match value {
+                    Some(value) if self.out.is_some() => {
+                        let out = self.out.expect("checked above");
+                        let fields = self.fields(&value.ty).expect("only a struct goes out this way");
+                        let values = self.values(value);
+                        self.store_fields(out, 0, &values, &fields);
+                        self.b.ins().return_(&[]);
+                    }
                     Some(value) => {
                         let value = self.expr(value);
                         self.b.ins().return_(&[value]);
@@ -655,10 +725,71 @@ impl Generator<'_> {
         self.b.ins().store(flags, len, list, runtime::LEN);
     }
 
+    fn var(&self, local: usize) -> Variable {
+        self.vars[local][0]
+    }
+
+    /// The types of a struct's fields, or `None` for any other type.
+    fn fields(&self, ty: &Type) -> Option<Vec<Type>> {
+        match ty {
+            Type::Struct(name) => Some(self.structs[name.as_str()].1.fields.iter().map(|(_, ty)| ty.clone()).collect()),
+            _ => None,
+        }
+    }
+
+    /// Bytes for one item of a list: a struct takes eight for each field.
+    fn item_size(&self, ty: &Type) -> i64 {
+        match ty {
+            Type::Bool => 1,
+            Type::Struct(name) => 8 * self.structs[name.as_str()].1.fields.len() as i64,
+            _ => 8,
+        }
+    }
+
     fn unchecked_address(&mut self, list: Value, index: Value, ty: &Type) -> Value {
         let items = self.header(list, runtime::ITEMS);
-        let offset = if *ty == Type::Bool { index } else { self.b.ins().ishl_imm_u(index, 3) };
+        let size = self.item_size(ty);
+        let offset = match size {
+            1 => index,
+            _ if size.count_ones() == 1 => self.b.ins().ishl_imm_u(index, i64::from(size.trailing_zeros())),
+            // The index is inside the list, so this fits.
+            _ => self.b.ins().imul_imm_s(index, size),
+        };
         self.b.ins().iadd(items, offset)
+    }
+
+    /// Fields in memory take eight bytes each, a bool too, so that the runtime can show them.
+    fn store_fields(&mut self, address: Value, offset: i32, values: &[Value], tys: &[Type]) {
+        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+        for (i, (&value, ty)) in values.iter().zip(tys).enumerate() {
+            let value = self.pack(value, ty);
+            self.b.ins().store(flags, value, address, offset + 8 * i as i32);
+        }
+    }
+
+    fn load_fields(&mut self, address: Value, tys: &[Type]) -> Vec<Value> {
+        tys.iter().enumerate().map(|(i, ty)| self.load_at(address, 8 * i as i32, ty)).collect()
+    }
+
+    /// A copy on the stack, for the runtime to read.
+    fn spill(&mut self, values: &[Value], tys: &[Type]) -> Value {
+        let size = 8 * values.len() as u32;
+        let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+        let address = self.b.ins().stack_addr(types::I64, slot, 0);
+        self.store_fields(address, 0, values, tys);
+        address
+    }
+
+    /// Takes the last item off the list, and gives where it was.
+    fn pop(&mut self, list: &TExpr, line: u32) -> Value {
+        let ty = self.item_type(list);
+        let list = self.expr(list);
+        let len = self.header(list, runtime::LEN);
+        let empty = self.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
+        self.fail_if(empty, Failure::PopEmpty, line, None);
+        let last = self.b.ins().iadd_imm_s(len, -1);
+        self.set_len(list, last);
+        self.unchecked_address(list, last, &ty)
     }
 
     fn item_address(&mut self, list: Value, index: Value, ty: &Type, line: u32) -> Value {
@@ -670,8 +801,12 @@ impl Generator<'_> {
     }
 
     fn load_item(&mut self, address: Value, ty: &Type) -> Value {
+        self.load_at(address, 0, ty)
+    }
+
+    fn load_at(&mut self, address: Value, offset: i32, ty: &Type) -> Value {
         let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
-        self.b.ins().load(machine_type(ty), flags, address, 0)
+        self.b.ins().load(machine_type(ty), flags, address, offset)
     }
 
     fn pack(&mut self, value: Value, ty: &Type) -> Value {
@@ -697,6 +832,75 @@ impl Generator<'_> {
         self.call_or_value(expr).expect("the checker requires a value")
     }
 
+    /// Every machine value of an expression: one for each field of a struct, otherwise one.
+    fn values(&mut self, expr: &TExpr) -> Vec<Value> {
+        let Some(fields) = self.fields(&expr.ty) else { return vec![self.expr(expr)] };
+        match &expr.kind {
+            TKind::Local(local) => self.vars[*local].clone().into_iter().map(|var| self.b.use_var(var)).collect(),
+            TKind::Construct(values) => {
+                // In the order they were written, each into its own place.
+                let mut found = vec![None; fields.len()];
+                for (field, value) in values {
+                    found[*field] = Some(self.expr(value));
+                }
+                found.into_iter().map(|value| value.expect("the checker requires every field")).collect()
+            }
+            TKind::Call(index, args) => self.call_user(*index, args, &expr.ty),
+            TKind::Index(list, index) => {
+                let list = self.expr(list);
+                let index = self.expr(index);
+                let address = self.item_address(list, index, &expr.ty, expr.line);
+                self.load_fields(address, &fields)
+            }
+            TKind::Builtin(Builtin::Pop, args) => {
+                let address = self.pop(&args[0], expr.line);
+                self.load_fields(address, &fields)
+            }
+            TKind::If(condition, then, otherwise) => {
+                let [then_block, else_block, done] = [(); 3].map(|()| self.b.create_block());
+                let results = fields.iter().map(|ty| self.b.append_block_param(done, machine_type(ty))).collect();
+                self.br_cond(condition, then_block, else_block);
+                for (block, side) in [(then_block, then), (else_block, otherwise)] {
+                    self.b.switch_to_block(block);
+                    let values: Vec<BlockArg> = self.values(side).into_iter().map(BlockArg::Value).collect();
+                    self.b.ins().jump(done, &values);
+                }
+                self.b.switch_to_block(done);
+                results
+            }
+            _ => unreachable!("nothing else gives a struct"),
+        }
+    }
+
+    /// The values a user function returns: none, one, or the fields of a struct.
+    fn call_user(&mut self, index: usize, args: &[TExpr], returns: &Type) -> Vec<Value> {
+        let fields = self.fields(returns);
+        let slot = fields.as_ref().map(|fields| {
+            let data = StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * fields.len() as u32, 3);
+            self.b.create_sized_stack_slot(data)
+        });
+        let mut values: Vec<Value> = slot.map(|slot| self.b.ins().stack_addr(types::I64, slot, 0)).into_iter().collect();
+        for arg in args {
+            values.extend(self.values(arg));
+        }
+        // Arguments belong to the caller. Restore it even for void and recursive calls.
+        let result = if let Some(caller) = self.profile_caller {
+            self.profile_switch(index, true);
+            let result = self.call(self.functions[index], &values);
+            self.profile_switch(caller, false);
+            result
+        } else {
+            self.call(self.functions[index], &values)
+        };
+        match (fields, slot) {
+            (Some(fields), Some(slot)) => {
+                let load = |(i, ty): (usize, &Type)| self.b.ins().stack_load(types::I64, machine_type(ty), slot, 8 * i as i32);
+                fields.iter().enumerate().map(load).collect()
+            }
+            _ => result.into_iter().collect(),
+        }
+    }
+
     /// `None` only for a call that returns nothing.
     fn call_or_value(&mut self, expr: &TExpr) -> Option<Value> {
         Some(match &expr.kind {
@@ -704,7 +908,7 @@ impl Generator<'_> {
             TKind::Float(n) => self.b.ins().f64const(*n),
             TKind::Bool(b) => self.b.ins().iconst(types::I8, i64::from(*b)),
             TKind::Text(text) => self.int(runtime::new_text(text.clone())),
-            TKind::Local(local) => self.b.use_var(self.vars[*local]),
+            TKind::Local(local) => self.b.use_var(self.var(*local)),
             TKind::Negate(inner) => {
                 let value = self.expr(inner);
                 if inner.ty == Type::Float {
@@ -745,23 +949,36 @@ impl Generator<'_> {
                 let right = self.expr(right);
                 self.binary(*op, ty, left, right, expr.line, constant)
             }
-            TKind::Call(index, args) => {
-                let args: Vec<Value> = args.iter().map(|arg| self.expr(arg)).collect();
-                // Arguments belong to the caller. Restore it even for void and recursive calls.
-                if let Some(caller) = self.profile_caller {
-                    self.profile_switch(*index, true);
-                    let result = self.call(self.functions[*index], &args);
-                    self.profile_switch(caller, false);
-                    return result;
-                }
-                return self.call(self.functions[*index], &args);
-            }
+            TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).first().copied(),
             TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
             TKind::Index(list, index) => {
                 let list = self.expr(list);
                 let index = self.expr(index);
                 let address = self.item_address(list, index, &expr.ty, expr.line);
                 self.load_item(address, &expr.ty)
+            }
+            // Only the field it needs, straight from the list.
+            TKind::Field(base, field) if let TKind::Index(list, index) = &base.kind => {
+                let list = self.expr(list);
+                let index = self.expr(index);
+                let address = self.item_address(list, index, &base.ty, base.line);
+                self.load_at(address, 8 * *field as i32, &expr.ty)
+            }
+            TKind::Field(base, field) => self.values(base)[*field],
+            TKind::Construct(_) => unreachable!("a struct has several values, which `values` gives"),
+            TKind::List(values) if let Some(fields) = self.fields(&self.item_type(expr)) => {
+                let (len, zero, line) = (self.int(values.len() as i64), self.int(0), self.int(expr.line.into()));
+                // The items run first: they may be calls that take a while or stop the program.
+                let rows: Vec<Vec<Value>> = values.iter().map(|value| self.values(value)).collect();
+                let width = self.int(fields.len() as i64);
+                let list = self.call_runtime("new_rows", &[len, zero, width, line])?;
+                if !rows.is_empty() {
+                    let items = self.header(list, runtime::ITEMS);
+                    for (i, row) in rows.iter().enumerate() {
+                        self.store_fields(items, (8 * fields.len() * i) as i32, row, &fields);
+                    }
+                }
+                list
             }
             TKind::List(values) => {
                 let (len, zero, line) = (self.int(values.len() as i64), self.int(0), self.int(expr.line.into()));
@@ -777,6 +994,14 @@ impl Generator<'_> {
                     }
                 }
                 list
+            }
+            TKind::Repeat(value, count) if let Some(fields) = self.fields(&value.ty) => {
+                let values = self.values(value);
+                let fill = self.spill(&values, &fields);
+                let count = self.expr(count);
+                let width = self.int(fields.len() as i64);
+                let line = self.int(expr.line.into());
+                return self.call_runtime("new_rows", &[count, fill, width, line]);
             }
             TKind::Repeat(value, count) => {
                 let ctor = if value.ty == Type::Bool { "new_bytes" } else { "new_list" };
@@ -806,9 +1031,15 @@ impl Generator<'_> {
     fn builtin(&mut self, builtin: Builtin, args: &[TExpr], line: u32) -> Option<Value> {
         match builtin {
             Builtin::Print | Builtin::Str => {
-                let value = self.bits(&args[0]);
-                let tag = self.int(runtime::tag_of(&args[0].ty));
-                self.call_runtime(if builtin == Builtin::Print { "print" } else { "to_text" }, &[value, tag])
+                let value = match self.fields(&args[0].ty) {
+                    Some(fields) => {
+                        let values = self.values(&args[0]);
+                        self.spill(&values, &fields)
+                    }
+                    None => self.bits(&args[0]),
+                };
+                let kind = self.int(tag(&args[0].ty, self.structs));
+                self.call_runtime(if builtin == Builtin::Print { "print" } else { "to_text" }, &[value, kind])
             }
             Builtin::Len => {
                 let value = self.expr(&args[0]);
@@ -821,7 +1052,8 @@ impl Generator<'_> {
             Builtin::Push => {
                 let list = self.expr(&args[0]);
                 let ty = &args[1].ty;
-                let value = self.expr(&args[1]);
+                let values = self.values(&args[1]);
+                let fields = self.fields(ty);
                 // Write it here while there is room. Only a full list needs the runtime.
                 let [room, full, done] = [(); 3].map(|()| self.b.create_block());
                 let len = self.header(list, runtime::LEN);
@@ -831,28 +1063,36 @@ impl Generator<'_> {
                 self.b.set_cold_block(full);
                 self.b.switch_to_block(room);
                 let address = self.unchecked_address(list, len, ty);
-                let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
-                self.b.ins().store(flags, value, address, 0);
+                match &fields {
+                    Some(fields) => self.store_fields(address, 0, &values, fields),
+                    None => {
+                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                        self.b.ins().store(flags, values[0], address, 0);
+                    }
+                }
                 let longer = self.b.ins().iadd_imm_s(len, 1);
                 self.set_len(list, longer);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(full);
-                let bits = self.pack(value, ty);
                 let line = self.int(line.into());
-                self.call_runtime(if *ty == Type::Bool { "push_byte" } else { "push" }, &[list, bits, line]);
+                match &fields {
+                    Some(fields) => {
+                        let row = self.spill(&values, fields);
+                        let width = self.int(fields.len() as i64);
+                        self.call_runtime("push_row", &[list, row, width, line]);
+                    }
+                    None => {
+                        let bits = self.pack(values[0], ty);
+                        self.call_runtime(if *ty == Type::Bool { "push_byte" } else { "push" }, &[list, bits, line]);
+                    }
+                }
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
                 None
             }
             Builtin::Pop => {
                 let ty = self.item_type(&args[0]);
-                let list = self.expr(&args[0]);
-                let len = self.header(list, runtime::LEN);
-                let empty = self.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
-                self.fail_if(empty, Failure::PopEmpty, line, None);
-                let last = self.b.ins().iadd_imm_s(len, -1);
-                self.set_len(list, last);
-                let address = self.unchecked_address(list, last, &ty);
+                let address = self.pop(&args[0], line);
                 Some(self.load_item(address, &ty))
             }
             Builtin::Swap => {
@@ -860,10 +1100,15 @@ impl Generator<'_> {
                 let list = self.expr(&args[0]);
                 let [i, j] = [&args[1], &args[2]].map(|index| self.expr(index));
                 let [i, j] = [i, j].map(|index| self.item_address(list, index, &ty, line));
-                let [a, b] = [i, j].map(|address| self.load_item(address, &ty));
+                // A struct moves word by word, whatever its fields hold.
+                let words = self.fields(&ty).map_or_else(|| vec![ty.clone()], |fields| vec![Type::Int; fields.len()]);
                 let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
-                self.b.ins().store(flags, b, i, 0);
-                self.b.ins().store(flags, a, j, 0);
+                for (k, word) in words.iter().enumerate() {
+                    let offset = 8 * k as i32;
+                    let [a, b] = [i, j].map(|address| self.load_at(address, offset, word));
+                    self.b.ins().store(flags, b, i, offset);
+                    self.b.ins().store(flags, a, j, offset);
+                }
                 None
             }
             Builtin::Min | Builtin::Max => {

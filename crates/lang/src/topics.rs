@@ -74,8 +74,8 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "unknown-type",
-        tip: "the types are int, float, bool, text, and lists such as [int]",
-        why: "Only these types exist. A list is written with its item type inside brackets, and lists can hold lists: [[int]].",
+        tip: "the types are int, float, bool, text, lists such as [int], and the structs defined in the file",
+        why: "Only these types exist, plus each `struct` in the file. A list is written with its item type inside brackets, and lists can hold lists: [[int]].",
         wrong: "let name: string = \"a\"",
         right: "let name: text = \"a\"\nlet grid: [[int]] = [[1, 2], [3, 4]]",
     },
@@ -108,6 +108,20 @@ pub const TOPICS: &[Topic] = &[
         right: "const each = 35\nfn price(n: int) -> int { return n * each }",
     },
     Topic {
+        name: "struct-in-block",
+        tip: "move the struct out of the block",
+        why: "A struct is a type, and a type is known in the whole file, so it is defined at the outer level. It can be used even above its definition.",
+        wrong: "if true {\n  struct Point { x: int, y: int }\n}",
+        right: "struct Point { x: int, y: int }\nif true { print(Point(x: 1, y: 2)) }",
+    },
+    Topic {
+        name: "nested-struct",
+        tip: "copy the inner struct's fields into this one, or hold a list of it",
+        why: "A field holds an int, float, bool, text or list. A struct inside a struct isn't supported yet. A struct can never hold itself directly, because it would never end, but it can hold a list of itself.",
+        wrong: "struct Point { x: int, y: int }\nstruct Line { from: Point, to: Point }",
+        right: "struct Line { from_x: int, from_y: int, to_x: int, to_y: int }\nstruct Place { name: text, near: [Place] }",
+    },
+    Topic {
         name: "const-value",
         tip: "write the result itself, or use `let` and pass it as a parameter",
         why: "A const holds one number, bool or text that is written out, such as `60`, `-1.5` or `\"hi\"`. Calculations, calls, lists, other consts and text with `{ }` belong in `let`.",
@@ -116,8 +130,8 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "bad-target",
-        tip: "put a variable or a list item on the left of `=`",
-        why: "`=` stores a value somewhere, so its left side must be a place: `x` or `items[0]`.",
+        tip: "put a variable, a list item or a field on the left of `=`",
+        why: "`=` stores a value somewhere, so its left side must be a place: `x`, `items[0]`, `p.x` or `items[0].x`.",
         wrong: "var x = 1\nx + 1 = 5",
         right: "var x = 1\nx = 5 - 1",
     },
@@ -142,6 +156,13 @@ pub const TOPICS: &[Topic] = &[
         why: "A function only sees its parameters, its own variables, and every `const`. A value that never changes can be a `const`; anything else is passed, so that the function's first line shows what it depends on.",
         wrong: "let rate = 7\nfn tax(price: int) -> int { return price * rate / 100 }\nprint(tax(200))",
         right: "let rate = 7\nfn tax(price: int, rate: int) -> int { return price * rate / 100 }\nprint(tax(200, rate))",
+    },
+    Topic {
+        name: "unknown-field",
+        tip: "check the spelling against the struct's definition",
+        why: "A struct has exactly the fields written in its `struct` definition, and only a struct has fields. For a list, pick an item first.",
+        wrong: "struct Road { to: int, cost: int }\nlet road = Road(to: 2, cost: 5)\nprint(road.price)",
+        right: "struct Road { to: int, cost: int }\nlet road = Road(to: 2, cost: 5)\nprint(road.cost)",
     },
     Topic {
         name: "unknown-function",
@@ -212,6 +233,13 @@ pub const TOPICS: &[Topic] = &[
         why: "A call needs exactly one value for each parameter, in the same order.",
         wrong: "fn add(a: int, b: int) -> int { return a + b }\nprint(add(1))",
         right: "fn add(a: int, b: int) -> int { return a + b }\nprint(add(1, 2))",
+    },
+    Topic {
+        name: "missing-field",
+        tip: "write every field with its name, such as `Road(to: 2, cost: 5)`",
+        why: "A new struct needs a value for each of its fields, and each value needs its field's name. With names, two numbers can't swap places by mistake, and the order doesn't matter.",
+        wrong: "struct Road { to: int, cost: int }\nlet road = Road(2, 5)",
+        right: "struct Road { to: int, cost: int }\nlet road = Road(cost: 5, to: 2)",
     },
     Topic {
         name: "no-value",

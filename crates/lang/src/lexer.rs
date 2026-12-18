@@ -21,15 +21,15 @@ pub enum Piece {
     Code(Range<usize>),
 }
 
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 19] = [
     "and", "break", "const", "continue", "else", "false", "fn", "for", "if", "in", "let", "not", "or", "return",
-    "reverse", "true", "var", "while",
+    "reverse", "struct", "true", "var", "while",
 ];
 
 /// Longer symbols come first so that `<=` is not read as `<` and `=`.
-const SYMBOLS: [&str; 27] = [
+const SYMBOLS: [&str; 28] = [
     "->", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "..", "<", ">", "+", "-", "*", "/", "%", "=", "(", ")", "[",
-    "]", "{", "}", ",", ":", ";",
+    "]", "{", "}", ",", ":", ";", ".",
 ];
 
 pub fn lex(source: &str, range: Range<usize>) -> Result<Vec<(Token, Range<usize>)>, Error> {

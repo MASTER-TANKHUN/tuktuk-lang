@@ -9,12 +9,20 @@ const MAX_CHAIN: u32 = 500;
 const MAX_PARAMS: usize = 255;
 
 pub fn parse(source: &str) -> Result<Program, Error> {
-    let mut parser = Parser { source, tokens: lex(source, 0..source.len())?, at: 0, nesting: 0 };
-    let mut program = Program { consts: Vec::new(), functions: Vec::new(), main: Vec::new() };
+    let tokens = lex(source, 0..source.len())?;
+    // A type may name a struct defined further down.
+    let structs: Vec<&str> = tokens
+        .windows(2)
+        .filter(|pair| pair[0].0 == Token::Key("struct") && pair[1].0 == Token::Name)
+        .map(|pair| &source[pair[1].1.clone()])
+        .collect();
+    let mut parser = Parser { source, tokens, at: 0, nesting: 0, structs: &structs };
+    let mut program = Program { structs: Vec::new(), consts: Vec::new(), functions: Vec::new(), main: Vec::new() };
     loop {
         parser.skip_empty_statements();
         match parser.peek() {
             Token::EndOfFile => return Ok(program),
+            Token::Key("struct") => program.structs.push(parser.structure()?),
             Token::Key("const") => program.consts.push(parser.constant()?),
             Token::Key("fn") => program.functions.push(parser.function()?),
             _ => program.main.push(parser.statement()?),
@@ -30,6 +38,7 @@ struct Parser<'a> {
     tokens: Vec<(Token, Span)>,
     at: usize,
     nesting: u32,
+    structs: &'a [&'a str],
 }
 
 impl Parser<'_> {
@@ -141,6 +150,36 @@ impl Parser<'_> {
         Ok((name, span, ty, self.expr()?))
     }
 
+    fn structure(&mut self) -> Result<StructDef, Error> {
+        self.advance();
+        let (name, span) = self.name("the struct")?;
+        self.expect("{", "to start the fields")?;
+        let mut fields = Vec::new();
+        let mut separated = true;
+        loop {
+            separated |= *self.peek() == Token::EndOfLine;
+            self.skip_lines();
+            if self.accept(Token::Symbol("}")) {
+                break;
+            }
+            if !separated {
+                return Err(self.unexpected("expected `,` or a new line between fields"));
+            }
+            let (field, field_span) = self.name("the field")?;
+            if fields.len() == MAX_PARAMS {
+                let message = format!("a struct can't have more than {MAX_PARAMS} fields");
+                return Err(Error::new("too-complex", &field_span, message).hint("keep many values in a list"));
+            }
+            self.expect(":", "and a type after the field name")?;
+            fields.push(Param { name: field, span: field_span, ty: self.ty()? });
+            separated = self.accept(Token::Symbol(","));
+        }
+        if fields.is_empty() {
+            return Err(Error::new("syntax", &span, "a struct needs at least one field").hint("for example `struct Road { to: int }`"));
+        }
+        Ok(StructDef { name, span, fields })
+    }
+
     fn function(&mut self) -> Result<Function, Error> {
         self.advance();
         let (name, span) = self.name("the function")?;
@@ -178,8 +217,9 @@ impl Parser<'_> {
                     "float" => Ok(Type::Float),
                     "bool" => Ok(Type::Bool),
                     "text" => Ok(Type::Text),
+                    _ if self.structs.contains(&name) => Ok(Type::Struct(name.to_owned())),
                     _ => Err(Error::new("unknown-type", &span, format!("there is no type `{name}`"))
-                        .hint("the types are int, float, bool, text, and lists such as [int]")),
+                        .hint("the types are int, float, bool, text, lists such as [int], and the structs in this file")),
                 }
             }
             _ => Err(Error::new("syntax", &span, "expected a type").hint("for example int, text or [int]")),
@@ -267,6 +307,7 @@ impl Parser<'_> {
                 StmtKind::Continue
             }
             "const" => return Err(Error::new("const-in-block", &start, "a const can't be defined inside a block")),
+            "struct" => return Err(Error::new("struct-in-block", &start, "a struct can't be defined inside a block")),
             "fn" => return Err(Error::new("function-in-block", &start, "functions can't be defined inside a block")),
             _ => return self.simple_statement(),
         };
@@ -309,8 +350,8 @@ impl Parser<'_> {
                 let error = Error::new("bad-target", &span, "a variable is changed without parentheses around it");
                 return Err(error.hint("write `x = 5`, not `(x) = 5`"));
             }
-            ExprKind::Name(_) | ExprKind::Index(..) => {}
-            _ => return Err(Error::new("bad-target", &span, "only a variable or a list item can be changed")),
+            ExprKind::Name(_) | ExprKind::Index(..) | ExprKind::Field(..) => {}
+            _ => return Err(Error::new("bad-target", &span, "only a variable, a list item or a field can be changed")),
         }
         self.advance();
         self.skip_lines();
@@ -400,14 +441,19 @@ impl Parser<'_> {
         }
         let mut value = self.primary()?;
         let mut chain = 0;
-        while self.accept(Token::Symbol("[")) {
+        while matches!(self.peek(), Token::Symbol("[" | ".")) {
             chain += 1;
             if chain > MAX_CHAIN {
                 return Err(Error::new("too-complex", &self.span(), "this expression is too long"));
             }
-            let index = self.expr()?;
-            self.expect("]", "after the index")?;
-            let kind = ExprKind::Index(Box::new(value), Box::new(index));
+            let kind = if self.accept(Token::Symbol("[")) {
+                let index = self.expr()?;
+                self.expect("]", "after the index")?;
+                ExprKind::Index(Box::new(value), Box::new(index))
+            } else {
+                self.advance();
+                ExprKind::Field(Box::new(value), self.name("the field")?.0)
+            };
             value = Expr { kind, span: start..self.previous_end() };
         }
         Ok(value)
@@ -468,7 +514,16 @@ impl Parser<'_> {
     fn values(&mut self, close: &'static str, why: &str) -> Result<Vec<Expr>, Error> {
         let mut values = Vec::new();
         while *self.peek() != Token::Symbol(close) {
-            values.push(self.expr()?);
+            let start = self.span().start;
+            let named = *self.peek() == Token::Name && self.tokens[self.at + 1].0 == Token::Symbol(":");
+            values.push(if named {
+                let (name, _) = self.name("the field")?;
+                self.advance();
+                let value = self.expr()?;
+                Expr { kind: ExprKind::Named(name, Box::new(value)), span: start..self.previous_end() }
+            } else {
+                self.expr()?
+            });
             if !self.accept(Token::Symbol(",")) {
                 break;
             }
@@ -482,7 +537,7 @@ impl Parser<'_> {
             Piece::Plain(text) => Ok(TextPart::Plain(text)),
             Piece::Code(range) => {
                 let tokens = lex(self.source, range)?;
-                let mut inner = Parser { source: self.source, tokens, at: 0, nesting: self.nesting };
+                let mut inner = Parser { source: self.source, tokens, at: 0, nesting: self.nesting, structs: self.structs };
                 let value = inner.expr()?;
                 match inner.peek() {
                     Token::EndOfFile => Ok(TextPart::Value(value)),

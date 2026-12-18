@@ -64,7 +64,7 @@ function call, so the program runs much more slowly than with `run`.
 
 | | |
 |---|---|
-| Types | `int` (64 bit), `float`, `bool`, `text`, lists such as `[int]` |
+| Types | `int` (64 bit), `float`, `bool`, `text`, lists such as `[int]`, and `struct` |
 | Variables | `let` can't change, `var` can. `const` is one value the whole file can use. Names can be in any language |
 | Control | `if`/`else`, `while`, `for i in 0..10`, `for x in list`, `break`, `continue` |
 | Built in | `print` `str` `len` `push` `pop` `swap` `min` `max` `abs` `int` `float` `sqrt` `clock` |
@@ -96,14 +96,14 @@ in Rust. Run `python bench/city/run.py` to repeat it.
 
 - Long texts and most lists are never freed while a program runs. Only a list made with `[value; count]`
   inside a loop and not kept anywhere else reuses its memory. This is the next thing to fix.
-- No structs, maps, modules or file access yet.
+- No maps, modules or file access yet. A struct can't hold another struct directly.
 - Only tested on 64-bit Windows.
 
 ## What comes next
 
 In this order, because each step needs the ones before it:
 
-1. Errors a program can handle, memory that is freed while it runs, structs, maps and files.
+1. Errors a program can handle, memory that is freed while it runs, maps and files.
 2. A limit on memory and time for each task, so one failure doesn't stop the others.
 3. A database engine, written from scratch for Tuktuk.
 4. An HTTP server, and one command to install a program as a Windows service.

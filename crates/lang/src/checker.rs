@@ -6,9 +6,16 @@ use crate::error::{Error, Lines};
 use std::collections::{HashMap, HashSet};
 
 pub struct TProgram {
+    pub structs: Vec<TStruct>,
     pub functions: Vec<TFunction>,
     /// Index of the function made from the statements outside any function.
     pub main: usize,
+}
+
+/// The fields in the order they were written, which is also their order in memory.
+pub struct TStruct {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
 }
 
 pub struct TFunction {
@@ -26,7 +33,9 @@ pub struct TFunction {
 
 pub enum TStmt {
     Set(usize, TExpr),
-    SetItem { list: TExpr, index: TExpr, op: Option<Op>, value: TExpr, line: u32 },
+    SetField { local: usize, field: usize, value: TExpr },
+    /// `field`: only that field of the item changes.
+    SetItem { list: TExpr, index: TExpr, field: Option<usize>, op: Option<Op>, value: TExpr, line: u32 },
     Expr(TExpr),
     If(TExpr, Vec<TStmt>, Vec<TStmt>),
     While(TExpr, Vec<TStmt>),
@@ -56,6 +65,9 @@ pub enum TKind {
     Call(usize, Vec<TExpr>),
     Builtin(Builtin, Vec<TExpr>),
     Index(Box<TExpr>, Box<TExpr>),
+    Field(Box<TExpr>, usize),
+    /// Each value with the index of its field, in the order they were written.
+    Construct(Vec<(usize, TExpr)>),
     List(Vec<TExpr>),
     Repeat(Box<TExpr>, Box<TExpr>),
     If(Box<TExpr>, Box<TExpr>, Box<TExpr>),
@@ -96,7 +108,7 @@ pub const BUILTINS: [(&str, Builtin, &str); 13] = [
 ];
 
 /// Far more than anyone writes. Cranelift stops at 65,535 values that live through a loop, and a
-/// `for` loop adds a hidden one.
+/// `for` loop adds a hidden one. A struct counts once for each field.
 const MAX_LOCALS: usize = 10_000;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -117,6 +129,29 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         }
     }
 
+    let mut structs = HashMap::new();
+    for def in &program.structs {
+        let name = def.name.as_str();
+        if structs.contains_key(name) || signatures.contains_key(name) || BUILTINS.iter().any(|(b, ..)| *b == name) {
+            let error = Error::new("already-defined", &def.span, format!("`{name}` is already defined"));
+            errors.push(error.hint("pick another name for one of them"));
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for field in &def.fields {
+            if !seen.insert(field.name.as_str()) {
+                let message = format!("`{name}` already has a field `{}`", field.name);
+                errors.push(Error::new("already-defined", &field.span, message).hint("pick another name for one of them"));
+            }
+            if let Type::Struct(inner) = &field.ty {
+                let message = format!("a struct can't hold the struct `{inner}` directly");
+                let hint = format!("copy the fields of `{inner}` into `{name}`, or hold a list such as `[{inner}]`");
+                errors.push(Error::new("nested-struct", &field.span, message).hint(hint));
+            }
+        }
+        structs.insert(name, def);
+    }
+
     let top_level = program.main.iter().filter_map(|s| match &s.kind {
         StmtKind::Define { name, can_change, value, .. } => Some((name.as_str(), !can_change && is_literal(value))),
         _ => None,
@@ -127,6 +162,8 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
     let new = |returns: Option<Type>, consts| Checker {
         lines: &lines,
         consts,
+        structs: &structs,
+        words: 0,
         signatures: &signatures,
         top_level: &top_level,
         returns,
@@ -172,7 +209,9 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         return Err(errors);
     }
     functions.push(TFunction { locals: main.locals, params: 0, returns: Type::Nothing, body, scratch: main.scratch, pops: main.pops, line: 1 });
-    Ok(TProgram { main: functions.len() - 1, functions })
+    let fields = |def: &StructDef| def.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
+    let structs = program.structs.iter().map(|def| TStruct { name: def.name.clone(), fields: fields(def) }).collect();
+    Ok(TProgram { structs, main: functions.len() - 1, functions })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,6 +225,9 @@ struct Checker<'a> {
     lines: &'a Lines,
     /// `None` for a const with a mistake.
     consts: &'a HashMap<&'a str, Option<&'a Const>>,
+    structs: &'a HashMap<&'a str, &'a StructDef>,
+    /// Machine values the locals need so far.
+    words: usize,
     signatures: &'a HashMap<&'a str, (usize, &'a Function)>,
     /// Variables outside any function, and whether each could be a `const`.
     top_level: &'a HashMap<&'a str, bool>,
@@ -239,8 +281,13 @@ impl<'a> Checker<'a> {
     }
 
     fn define(&mut self, name: &str, ty: Type, origin: Origin, span: &Span) -> Result<usize> {
+        let before = self.words;
+        self.words += match &ty {
+            Type::Struct(name) => self.structs.get(name.as_str()).map_or(1, |def| def.fields.len()),
+            _ => 1,
+        };
         let index = self.new_local(ty);
-        if index == MAX_LOCALS {
+        if before <= MAX_LOCALS && self.words > MAX_LOCALS {
             let message = format!("more than {MAX_LOCALS} variables in one function");
             return Err(Error::new("too-complex", span, message).hint("keep many values in a list, or use more functions"));
         }
@@ -440,18 +487,7 @@ impl<'a> Checker<'a> {
         let whole = target.span.start..value.span.end;
         match &target.kind {
             ExprKind::Name(name) => {
-                if let Some(constant) = self.find_const(name) {
-                    constant?;
-                    return Err(Error::new("cannot-change", &target.span, format!("`{name}` is a const, it can't be changed"))
-                        .hint("use a `var` with another name"));
-                }
-                let (local, origin) = self.find(name, &target.span)?;
-                if origin != Origin::Var {
-                    return Err(Error::new("cannot-change", &target.span, format!("`{name}` can't be changed")).hint(match origin {
-                        Origin::Let => format!("define it with `var {name}` instead of `let {name}`"),
-                        _ => format!("copy it first: `var other = {name}`"),
-                    }));
-                }
+                let local = self.changeable(name, &target.span)?;
                 let ty = self.locals[local].clone();
                 let value = match op {
                     None => self.value_of(value, &ty)?,
@@ -463,23 +499,88 @@ impl<'a> Checker<'a> {
                 };
                 Ok(TStmt::Set(local, value))
             }
+            ExprKind::Field(base, name) => {
+                if let ExprKind::Name(variable) = &base.kind {
+                    let local = self.changeable(variable, &base.span)?;
+                    let whole_struct = TExpr { ty: self.locals[local].clone(), kind: TKind::Local(local), line };
+                    let (field, ty) = self.field(&whole_struct.ty, name, &target.span)?;
+                    let value = match op {
+                        None => self.value_of(value, &ty)?,
+                        Some(op) => {
+                            let current = TExpr { ty: ty.clone(), kind: TKind::Field(Box::new(whole_struct), field), line };
+                            let right = self.value(value, Some(&ty))?;
+                            self.binary(op, current, right, &whole)?
+                        }
+                    };
+                    return Ok(TStmt::SetField { local, field, value });
+                }
+                let ExprKind::Index(list, index) = &base.kind else {
+                    return Err(Error::new("bad-target", &target.span, "only a field of a variable or of a list item can be changed")
+                        .hint("store the struct with `var` first"));
+                };
+                let (list, index, item) = self.item(list, index)?;
+                let (field, ty) = self.field(&item, name, &target.span)?;
+                let value = self.item_value(op, value, ty, line, &whole)?;
+                Ok(TStmt::SetItem { list, index, field: Some(field), op, value, line })
+            }
             ExprKind::Index(list, index) => {
                 let (list, index, item) = self.item(list, index)?;
-                let value = match op {
-                    None => self.value_of(value, &item)?,
-                    Some(op) => {
-                        // Only the types matter here: code generation loads the current item itself.
-                        let right = self.value(value, Some(&item))?;
-                        let current = TExpr { ty: item, kind: TKind::Local(usize::MAX), line };
-                        match self.binary(op, current, right, &whole)?.kind {
-                            TKind::Binary(_, _, right) => *right,
-                            _ => unreachable!("`binary` always builds a Binary"),
-                        }
-                    }
-                };
-                Ok(TStmt::SetItem { list, index, op, value, line })
+                let value = self.item_value(op, value, item, line, &whole)?;
+                Ok(TStmt::SetItem { list, index, field: None, op, value, line })
             }
-            _ => unreachable!("the parser only accepts names and items here"),
+            _ => unreachable!("the parser only accepts names, items and fields here"),
+        }
+    }
+
+    /// The value written into a list item. With `op`, only its type matters: code generation
+    /// loads the current item itself.
+    fn item_value(&mut self, op: Option<Op>, value: &Expr, item: Type, line: u32, whole: &Span) -> Result<TExpr> {
+        Ok(match op {
+            None => self.value_of(value, &item)?,
+            Some(op) => {
+                let right = self.value(value, Some(&item))?;
+                let current = TExpr { ty: item, kind: TKind::Local(usize::MAX), line };
+                match self.binary(op, current, right, whole)?.kind {
+                    TKind::Binary(_, _, right) => *right,
+                    _ => unreachable!("`binary` always builds a Binary"),
+                }
+            }
+        })
+    }
+
+    /// The local behind a name that is about to change.
+    fn changeable(&self, name: &str, span: &Span) -> Result<usize> {
+        if let Some(constant) = self.find_const(name) {
+            constant?;
+            return Err(Error::new("cannot-change", span, format!("`{name}` is a const, it can't be changed"))
+                .hint("use a `var` with another name"));
+        }
+        let (local, origin) = self.find(name, span)?;
+        if origin != Origin::Var {
+            return Err(Error::new("cannot-change", span, format!("`{name}` can't be changed")).hint(match origin {
+                Origin::Let => format!("define it with `var {name}` instead of `let {name}`"),
+                _ => format!("copy it first: `var other = {name}`"),
+            }));
+        }
+        Ok(local)
+    }
+
+    /// Which field `name` is, and its type.
+    fn field(&self, ty: &Type, name: &str, span: &Span) -> Result<(usize, Type)> {
+        let Type::Struct(struct_name) = ty else {
+            let error = Error::new("unknown-field", span, format!("{ty} has no fields"));
+            return Err(match ty {
+                Type::List(_) => error.hint(format!("pick an item first, for example `items[0].{name}`")),
+                _ => error.hint("only a struct has fields"),
+            });
+        };
+        let def = self.structs[struct_name.as_str()];
+        match def.fields.iter().position(|field| field.name == name) {
+            Some(index) => Ok((index, def.fields[index].ty.clone())),
+            None => {
+                let error = Error::new("unknown-field", span, format!("`{struct_name}` has no field `{name}`"));
+                Err(suggest(error, name, def.fields.iter().map(|field| field.name.as_str())))
+            }
         }
     }
 
@@ -569,6 +670,15 @@ impl<'a> Checker<'a> {
             ExprKind::Index(list, index) => {
                 let (list, index, item) = self.item(list, index)?;
                 (item, TKind::Index(Box::new(list), Box::new(index)))
+            }
+            ExprKind::Field(base, name) => {
+                let base = self.value(base, None)?;
+                let (field, ty) = self.field(&base.ty, name, &expr.span)?;
+                (ty, TKind::Field(Box::new(base), field))
+            }
+            ExprKind::Named(name, _) => {
+                return Err(Error::new("syntax", &expr.span, format!("`{name}:` only goes before the fields of a struct"))
+                    .hint("functions take their values in order, without names"));
             }
             ExprKind::List(items) => return self.list(items, want, &expr.span),
             ExprKind::Repeat(value, count) => {
@@ -672,11 +782,15 @@ impl<'a> Checker<'a> {
         let allowed = match op {
             Op::Add => matches!(left.ty, Type::Int | Type::Float | Type::Text),
             Op::Rem => left.ty == Type::Int,
-            Op::Equal | Op::NotEqual => !matches!(left.ty, Type::List(_)),
+            Op::Equal | Op::NotEqual => !matches!(left.ty, Type::List(_) | Type::Struct(_)),
             _ => matches!(left.ty, Type::Int | Type::Float),
         };
         if !allowed {
-            return Err(Error::new("wrong-operator", span, format!("`{symbol}` doesn't work on {}", left.ty)));
+            let error = Error::new("wrong-operator", span, format!("`{symbol}` doesn't work on {}", left.ty));
+            return Err(match left.ty {
+                Type::Struct(_) => error.hint("work with the fields one by one, for example `a.cost == b.cost`"),
+                _ => error,
+            });
         }
         let ty = if op.level() == 3 { Type::Bool } else { left.ty.clone() };
         let line = self.lines.line(span.start);
@@ -687,6 +801,9 @@ impl<'a> Checker<'a> {
         let line = self.lines.line(span.start);
         if let Some((_, builtin, usage)) = BUILTINS.iter().find(|(builtin, ..)| *builtin == name) {
             return self.builtin(*builtin, name, usage, args, span);
+        }
+        if let Some(def) = self.structs.get(name).copied() {
+            return self.construct(def, args, span);
         }
         let Some((index, function)) = self.signatures.get(name).copied() else {
             let known = self.signatures.keys().copied().chain(BUILTINS.iter().map(|(name, ..)| *name));
@@ -701,6 +818,35 @@ impl<'a> Checker<'a> {
         let args = args.iter().zip(&function.params).map(|(arg, param)| self.value_of(arg, &param.ty));
         let args = args.collect::<Result<Vec<_>>>()?;
         Ok(TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line })
+    }
+
+    fn construct(&mut self, def: &StructDef, args: &[Expr], span: &Span) -> Result<TExpr> {
+        let example = || {
+            let fields: Vec<_> = def.fields.iter().map(|f| format!("{}: ...", f.name)).collect();
+            format!("write every field with its name: `{}({})`", def.name, fields.join(", "))
+        };
+        let mut values = Vec::new();
+        let mut given = vec![false; def.fields.len()];
+        for arg in args {
+            let ExprKind::Named(name, value) = &arg.kind else {
+                return Err(Error::new("missing-field", &arg.span, "this value has no field name").hint(example()));
+            };
+            let Some(field) = def.fields.iter().position(|f| f.name == *name) else {
+                let error = Error::new("unknown-field", &arg.span, format!("`{}` has no field `{name}`", def.name));
+                return Err(suggest(error, name, def.fields.iter().map(|f| f.name.as_str())));
+            };
+            if given[field] {
+                return Err(Error::new("already-defined", &arg.span, format!("`{name}` is given twice")).hint("keep one of them"));
+            }
+            given[field] = true;
+            values.push((field, self.value_of(value, &def.fields[field].ty)?));
+        }
+        if let Some(missing) = given.iter().position(|given| !given) {
+            let message = format!("`{}` needs a value for `{}`", def.name, def.fields[missing].name);
+            return Err(Error::new("missing-field", span, message).hint(example()));
+        }
+        let line = self.lines.line(span.start);
+        Ok(TExpr { ty: Type::Struct(def.name.clone()), kind: TKind::Construct(values), line })
     }
 
     fn builtin(&mut self, builtin: Builtin, name: &str, usage: &str, args: &[Expr], span: &Span) -> Result<TExpr> {

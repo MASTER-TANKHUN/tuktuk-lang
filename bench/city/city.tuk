@@ -8,6 +8,10 @@
 #  6. จำนวนแบบของค่าโดยสารรวมเมื่อจับคู่ผู้โดยสาร (Number theoretic transform)
 #  7. สมดุลราคา 250 เขตพร้อมกัน (Gaussian elimination)
 
+struct Road { to: int, cost: int, next: int }
+struct Pipe { to: int, room: int, next: int }
+struct Jam { top: int, added: int }
+
 const far = 1_000_000_000_000
 const hash_prime = 1_000_000_007
 const prime = 998_244_353
@@ -50,14 +54,12 @@ fn heap_pop(heap: [int], size: [int]) -> int {
   return top
 }
 
-fn add_road(first: [int], next: [int], to: [int], cost: [int], a: int, b: int, c: int) {
-  push(to, b)
-  push(cost, c)
-  push(next, first[a])
-  first[a] = len(to) - 1
+fn add_road(first: [int], roads: [Road], a: int, b: int, c: int) {
+  push(roads, Road(to: b, cost: c, next: first[a]))
+  first[a] = len(roads) - 1
 }
 
-fn dijkstra(n: int, first: [int], next: [int], to: [int], cost: [int], start: int, heap: [int]) -> [int] {
+fn dijkstra(n: int, first: [int], roads: [Road], start: int, heap: [int]) -> [int] {
   let dist = [far; n]
   let size = [0]
   dist[start] = 0
@@ -69,13 +71,13 @@ fn dijkstra(n: int, first: [int], next: [int], to: [int], cost: [int], start: in
     if d > dist[u] { continue }
     var e = first[u]
     while e >= 0 {
-      let v = to[e]
-      let through = d + cost[e]
-      if through < dist[v] {
-        dist[v] = through
-        heap_push(heap, size, through * n + v)
+      let road = roads[e]
+      let through = d + road.cost
+      if through < dist[road.to] {
+        dist[road.to] = through
+        heap_push(heap, size, through * n + road.to)
       }
-      e = next[e]
+      e = road.next
     }
   }
   return dist
@@ -115,12 +117,14 @@ fn best_tour(k: int, d: [int]) -> int {
 
 # ---- 3. จำนวนรถสูงสุด
 
-fn add_pipe(first: [int], next: [int], to: [int], room: [int], a: int, b: int, c: int) {
-  add_road(first, next, to, room, a, b, c)
-  add_road(first, next, to, room, b, a, 0)
+fn add_pipe(first: [int], pipes: [Pipe], a: int, b: int, c: int) {
+  push(pipes, Pipe(to: b, room: c, next: first[a]))
+  first[a] = len(pipes) - 1
+  push(pipes, Pipe(to: a, room: 0, next: first[b]))
+  first[b] = len(pipes) - 1
 }
 
-fn find_levels(first: [int], next: [int], to: [int], room: [int], level: [int], queue: [int], s: int, t: int) -> bool {
+fn find_levels(first: [int], pipes: [Pipe], level: [int], queue: [int], s: int, t: int) -> bool {
   for i in 0..len(level) { level[i] = -1 }
   level[s] = 0
   queue[0] = s
@@ -131,45 +135,45 @@ fn find_levels(first: [int], next: [int], to: [int], room: [int], level: [int], 
     read += 1
     var e = first[u]
     while e >= 0 {
-      let v = to[e]
-      if room[e] > 0 and level[v] < 0 {
-        level[v] = level[u] + 1
-        queue[write] = v
+      let pipe = pipes[e]
+      if pipe.room > 0 and level[pipe.to] < 0 {
+        level[pipe.to] = level[u] + 1
+        queue[write] = pipe.to
         write += 1
       }
-      e = next[e]
+      e = pipe.next
     }
   }
   return level[t] >= 0
 }
 
-fn send(u: int, t: int, amount: int, now: [int], next: [int], to: [int], room: [int], level: [int]) -> int {
+fn send(u: int, t: int, amount: int, now: [int], pipes: [Pipe], level: [int]) -> int {
   if u == t { return amount }
   while now[u] >= 0 {
     let e = now[u]
-    let v = to[e]
-    if room[e] > 0 and level[v] == level[u] + 1 {
-      let sent = send(v, t, min(amount, room[e]), now, next, to, room, level)
+    let pipe = pipes[e]
+    if pipe.room > 0 and level[pipe.to] == level[u] + 1 {
+      let sent = send(pipe.to, t, min(amount, pipe.room), now, pipes, level)
       if sent > 0 {
-        room[e] -= sent
-        if e % 2 == 0 { room[e + 1] += sent } else { room[e - 1] += sent }
+        pipes[e].room -= sent
+        if e % 2 == 0 { pipes[e + 1].room += sent } else { pipes[e - 1].room += sent }
         return sent
       }
     }
-    now[u] = next[e]
+    now[u] = pipe.next
   }
   return 0
 }
 
-fn max_flow(n: int, first: [int], next: [int], to: [int], room: [int], s: int, t: int) -> int {
+fn max_flow(n: int, first: [int], pipes: [Pipe], s: int, t: int) -> int {
   let level = [0; n]
   let queue = [0; n]
   let now = [0; n]
   var total = 0
-  while find_levels(first, next, to, room, level, queue, s, t) {
+  while find_levels(first, pipes, level, queue, s, t) {
     for i in 0..n { now[i] = first[i] }
     while true {
-      let sent = send(s, t, 1_000_000_000, now, next, to, room, level)
+      let sent = send(s, t, 1_000_000_000, now, pipes, level)
       if sent == 0 { break }
       total += sent
     }
@@ -179,26 +183,26 @@ fn max_flow(n: int, first: [int], next: [int], to: [int], room: [int], s: int, t
 
 # ---- 4. รถติดเป็นช่วง
 
-fn jam_add(top: [int], added: [int], node: int, l: int, r: int, from: int, to: int, amount: int) {
+fn jam_add(jams: [Jam], node: int, l: int, r: int, from: int, to: int, amount: int) {
   if to <= l or r <= from { return }
   if from <= l and r <= to {
-    top[node] += amount
-    added[node] += amount
+    jams[node].top += amount
+    jams[node].added += amount
     return
   }
   let middle = (l + r) / 2
-  jam_add(top, added, 2 * node, l, middle, from, to, amount)
-  jam_add(top, added, 2 * node + 1, middle, r, from, to, amount)
-  top[node] = max(top[2 * node], top[2 * node + 1]) + added[node]
+  jam_add(jams, 2 * node, l, middle, from, to, amount)
+  jam_add(jams, 2 * node + 1, middle, r, from, to, amount)
+  jams[node].top = max(jams[2 * node].top, jams[2 * node + 1].top) + jams[node].added
 }
 
-fn jam_max(top: [int], added: [int], node: int, l: int, r: int, from: int, to: int) -> int {
+fn jam_max(jams: [Jam], node: int, l: int, r: int, from: int, to: int) -> int {
   if to <= l or r <= from { return 0 }
-  if from <= l and r <= to { return top[node] }
+  if from <= l and r <= to { return jams[node].top }
   let middle = (l + r) / 2
-  let left = jam_max(top, added, 2 * node, l, middle, from, to)
-  let right = jam_max(top, added, 2 * node + 1, middle, r, from, to)
-  return max(left, right) + added[node]
+  let left = jam_max(jams, 2 * node, l, middle, from, to)
+  let right = jam_max(jams, 2 * node + 1, middle, r, from, to)
+  return max(left, right) + jams[node].added
 }
 
 # ---- 5. เส้นทางที่วิ่งซ้ำ
@@ -356,26 +360,24 @@ let seed = [20261215]
 var t = clock()
 
 let crossings = 20_000
-let roads = 60_000
+let extra_roads = 60_000
 let first = [-1; crossings]
-let next: [int] = []
-let to: [int] = []
-let cost: [int] = []
-for i in 1..crossings + roads {
+let roads: [Road] = []
+for i in 1..crossings + extra_roads {
   let a = if i >= crossings { random(seed, crossings) } else { i - 1 }
   let b = if i >= crossings { random(seed, crossings) } else { i }
   let c = 1 + random(seed, 1000)
-  add_road(first, next, to, cost, a, b, c)
-  add_road(first, next, to, cost, b, a, c)
+  add_road(first, roads, a, b, c)
+  add_road(first, roads, b, a, c)
 }
 let k = 16
 let stops = [0; k]
 for i in 0..k { stops[i] = random(seed, crossings) }
-let heap = [0; len(to) + 1]
+let heap = [0; len(roads) + 1]
 let between = [0; k * k]
 var all = 0
 for i in 0..k {
-  let dist = dijkstra(crossings, first, next, to, cost, stops[i], heap)
+  let dist = dijkstra(crossings, first, roads, stops[i], heap)
   for j in 0..k { between[i * k + j] = dist[stops[j]] }
   for x in dist { all = (all * 31 + x) % hash_prime }
 }
@@ -391,35 +393,32 @@ let layers = 60
 let width = 60
 let nodes = layers * width + 2
 let pipe_first = [-1; nodes]
-let pipe_next: [int] = []
-let pipe_to: [int] = []
-let room: [int] = []
+let pipes: [Pipe] = []
 for i in 0..width {
-  add_pipe(pipe_first, pipe_next, pipe_to, room, nodes - 2, i, 1_000_000)
-  add_pipe(pipe_first, pipe_next, pipe_to, room, nodes - 3 - i, nodes - 1, 1_000_000)
+  add_pipe(pipe_first, pipes, nodes - 2, i, 1_000_000)
+  add_pipe(pipe_first, pipes, nodes - 3 - i, nodes - 1, 1_000_000)
 }
 for layer in 0..layers - 1 {
   for i in 0..width * 12 {
     let a = layer * width + i % width
     let b = (layer + 1) * width + random(seed, width)
-    add_pipe(pipe_first, pipe_next, pipe_to, room, a, b, 1 + random(seed, 1000))
+    add_pipe(pipe_first, pipes, a, b, 1 + random(seed, 1000))
   }
 }
-print("3 max flow {max_flow(nodes, pipe_first, pipe_next, pipe_to, room, nodes - 2, nodes - 1)}")
+print("3 max flow {max_flow(nodes, pipe_first, pipes, nodes - 2, nodes - 1)}")
 print("time 3 {clock() - t}")
 
 t = clock()
 let streets = 131_072
-let top = [0; 2 * streets]
-let added = [0; 2 * streets]
+let segments = [Jam(top: 0, added: 0); 2 * streets]
 var jams = 0
 for i in 0..100_000 {
   var a = random(seed, streets)
   var b = random(seed, streets)
-  jam_add(top, added, 1, 0, streets, min(a, b), max(a, b) + 1, 1 + random(seed, 100))
+  jam_add(segments, 1, 0, streets, min(a, b), max(a, b) + 1, 1 + random(seed, 100))
   a = random(seed, streets)
   b = random(seed, streets)
-  jams = (jams * 31 + jam_max(top, added, 1, 0, streets, min(a, b), max(a, b) + 1)) % hash_prime
+  jams = (jams * 31 + jam_max(segments, 1, 0, streets, min(a, b), max(a, b) + 1)) % hash_prime
 }
 print("4 traffic jams {jams}")
 print("time 4 {clock() - t}")

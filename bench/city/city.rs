@@ -8,9 +8,9 @@ fn random(seed: &mut i64, limit: i64) -> i64 {
 
 // ---- 1. shortest paths
 
-fn heap_push(heap: &mut [i64], size: &mut usize, value: i64) {
-    let mut i = *size;
-    *size += 1;
+fn heap_push(heap: &mut Vec<i64>, value: i64) {
+    heap.push(value);
+    let mut i = heap.len() - 1;
     while i > 0 {
         let parent = (i - 1) / 2;
         if heap[parent] <= value {
@@ -22,11 +22,13 @@ fn heap_push(heap: &mut [i64], size: &mut usize, value: i64) {
     heap[i] = value;
 }
 
-fn heap_pop(heap: &mut [i64], size: &mut usize) -> i64 {
+fn heap_pop(heap: &mut Vec<i64>) -> i64 {
+    let value = heap.pop().unwrap();
+    let n = heap.len();
+    if n == 0 {
+        return value;
+    }
     let top = heap[0];
-    *size -= 1;
-    let n = *size;
-    let value = heap[n];
     let mut i = 0;
     loop {
         let mut child = 2 * i + 1;
@@ -46,54 +48,30 @@ fn heap_pop(heap: &mut [i64], size: &mut usize) -> i64 {
     top
 }
 
-#[derive(Default)]
-struct Roads {
-    first: Vec<i64>,
-    next: Vec<i64>,
-    to: Vec<i64>,
-    cost: Vec<i64>,
+struct Road {
+    to: usize,
+    cost: i64,
 }
 
-impl Roads {
-    fn new(n: usize) -> Self {
-        Roads { first: vec![-1; n], ..Default::default() }
-    }
-
-    fn add(&mut self, a: i64, b: i64, c: i64) {
-        self.to.push(b);
-        self.cost.push(c);
-        self.next.push(self.first[a as usize]);
-        self.first[a as usize] = self.to.len() as i64 - 1;
-    }
-
-    fn add_pipe(&mut self, a: i64, b: i64, c: i64) {
-        self.add(a, b, c);
-        self.add(b, a, 0);
-    }
-}
-
-fn dijkstra(n: i64, roads: &Roads, start: i64, heap: &mut [i64]) -> Vec<i64> {
+fn dijkstra(city: &[Vec<Road>], start: usize) -> Vec<i64> {
     let far = 1_000_000_000_000;
-    let mut dist = vec![far; n as usize];
-    let mut size = 0;
-    dist[start as usize] = 0;
-    heap_push(heap, &mut size, start);
-    while size > 0 {
-        let key = heap_pop(heap, &mut size);
-        let u = key % n;
+    let n = city.len() as i64;
+    let mut dist = vec![far; city.len()];
+    dist[start] = 0;
+    let mut queue = vec![start as i64];
+    while !queue.is_empty() {
+        let key = heap_pop(&mut queue);
+        let u = (key % n) as usize;
         let d = key / n;
-        if d > dist[u as usize] {
+        if d > dist[u] {
             continue;
         }
-        let mut e = roads.first[u as usize];
-        while e >= 0 {
-            let v = roads.to[e as usize];
-            let through = d + roads.cost[e as usize];
-            if through < dist[v as usize] {
-                dist[v as usize] = through;
-                heap_push(heap, &mut size, through * n + v);
+        for road in &city[u] {
+            let through = d + road.cost;
+            if through < dist[road.to] {
+                dist[road.to] = through;
+                heap_push(&mut queue, through * n + road.to as i64);
             }
-            e = roads.next[e as usize];
         }
     }
     dist
@@ -101,8 +79,9 @@ fn dijkstra(n: i64, roads: &Roads, start: i64, heap: &mut [i64]) -> Vec<i64> {
 
 // ---- 2. best tour
 
-fn best_tour(k: usize, d: &[i64]) -> i64 {
+fn best_tour(d: &[Vec<i64>]) -> i64 {
     let far = 1_000_000_000_000;
+    let k = d.len();
     let mut bit = vec![1usize; k + 1];
     for i in 0..k {
         bit[i + 1] = bit[i] * 2;
@@ -127,84 +106,85 @@ fn best_tour(k: usize, d: &[i64]) -> i64 {
                     continue;
                 }
                 let at = (set + bit[stop]) * k + stop;
-                let total = so_far + d[last * k + stop];
-                if total < best[at] {
-                    best[at] = total;
-                }
+                best[at] = best[at].min(so_far + d[last][stop]);
             }
         }
     }
     let mut answer = far;
     for last in 1..k {
-        answer = answer.min(best[(sets - 1) * k + last] + d[last * k]);
+        answer = answer.min(best[(sets - 1) * k + last] + d[last][0]);
     }
     answer
 }
 
 // ---- 3. max flow
 
-fn find_levels(pipes: &Roads, level: &mut [i64], queue: &mut [i64], s: usize, t: usize) -> bool {
-    level.fill(-1);
-    level[s] = 0;
-    queue[0] = s as i64;
-    let (mut read, mut write) = (0, 1);
-    while read < write {
-        let u = queue[read] as usize;
-        read += 1;
-        let mut e = pipes.first[u];
-        while e >= 0 {
-            let v = pipes.to[e as usize] as usize;
-            if pipes.cost[e as usize] > 0 && level[v] < 0 {
-                level[v] = level[u] + 1;
-                queue[write] = v as i64;
-                write += 1;
-            }
-            e = pipes.next[e as usize];
-        }
-    }
-    level[t] >= 0
+struct Pipe {
+    to: usize,
+    room: i64,
+    back: usize,
 }
 
-fn send(u: usize, t: usize, amount: i64, now: &mut [i64], pipes: &mut Roads, level: &[i64]) -> i64 {
+fn add_pipe(pipes: &mut [Vec<Pipe>], a: usize, b: usize, room: i64) {
+    let back = pipes[b].len();
+    pipes[a].push(Pipe { to: b, room, back });
+    let back = pipes[a].len() - 1;
+    pipes[b].push(Pipe { to: a, room: 0, back });
+}
+
+fn find_levels(pipes: &[Vec<Pipe>], s: usize) -> Vec<i64> {
+    let mut level = vec![-1; pipes.len()];
+    level[s] = 0;
+    let mut queue = vec![s];
+    let mut read = 0;
+    while read < queue.len() {
+        let u = queue[read];
+        read += 1;
+        for pipe in &pipes[u] {
+            if pipe.room > 0 && level[pipe.to] < 0 {
+                level[pipe.to] = level[u] + 1;
+                queue.push(pipe.to);
+            }
+        }
+    }
+    level
+}
+
+fn send(pipes: &mut [Vec<Pipe>], now: &mut [usize], level: &[i64], u: usize, t: usize, amount: i64) -> i64 {
     if u == t {
         return amount;
     }
-    while now[u] >= 0 {
-        let e = now[u] as usize;
-        let v = pipes.to[e] as usize;
-        if pipes.cost[e] > 0 && level[v] == level[u] + 1 {
-            let sent = send(v, t, amount.min(pipes.cost[e]), now, pipes, level);
+    while now[u] < pipes[u].len() {
+        let Pipe { to, room, back } = pipes[u][now[u]];
+        if room > 0 && level[to] == level[u] + 1 {
+            let sent = send(pipes, now, level, to, t, amount.min(room));
             if sent > 0 {
-                pipes.cost[e] -= sent;
-                if e % 2 == 0 {
-                    pipes.cost[e + 1] += sent;
-                } else {
-                    pipes.cost[e - 1] += sent;
-                }
+                pipes[u][now[u]].room -= sent;
+                pipes[to][back].room += sent;
                 return sent;
             }
         }
-        now[u] = pipes.next[e];
+        now[u] += 1;
     }
     0
 }
 
-fn max_flow(n: usize, pipes: &mut Roads, s: usize, t: usize) -> i64 {
-    let mut level = vec![0; n];
-    let mut queue = vec![0; n];
-    let mut now = vec![0; n];
+fn max_flow(pipes: &mut [Vec<Pipe>], s: usize, t: usize) -> i64 {
     let mut total = 0;
-    while find_levels(pipes, &mut level, &mut queue, s, t) {
-        now.copy_from_slice(&pipes.first);
+    loop {
+        let level = find_levels(pipes, s);
+        if level[t] < 0 {
+            return total;
+        }
+        let mut now = vec![0; pipes.len()];
         loop {
-            let sent = send(s, t, 1_000_000_000, &mut now, pipes, &level);
+            let sent = send(pipes, &mut now, &level, s, t, 1_000_000_000);
             if sent == 0 {
                 break;
             }
             total += sent;
         }
     }
-    total
 }
 
 // ---- 4. traffic jams
@@ -431,28 +411,20 @@ fn main() {
 
     let t = Instant::now();
     let crossings = 20_000i64;
-    let road_count = 60_000;
-    let mut roads = Roads::new(crossings as usize);
-    for i in 1..crossings + road_count {
-        let (mut a, mut b) = (i - 1, i);
-        if i >= crossings {
-            a = random(seed, crossings);
-            b = random(seed, crossings);
-        }
-        let c = 1 + random(seed, 1000);
-        roads.add(a, b, c);
-        roads.add(b, a, c);
+    let mut city: Vec<Vec<Road>> = (0..crossings).map(|_| Vec::new()).collect();
+    for i in 1..crossings + 60_000 {
+        let a = if i < crossings { i - 1 } else { random(seed, crossings) } as usize;
+        let b = if i < crossings { i } else { random(seed, crossings) } as usize;
+        let cost = 1 + random(seed, 1000);
+        city[a].push(Road { to: b, cost });
+        city[b].push(Road { to: a, cost });
     }
-    let k = 16;
-    let stops: Vec<i64> = (0..k).map(|_| random(seed, crossings)).collect();
-    let mut heap = vec![0; roads.to.len() + 1];
-    let mut between = vec![0; k * k];
+    let stops: Vec<usize> = (0..16).map(|_| random(seed, crossings) as usize).collect();
+    let mut between = Vec::new();
     let mut all = 0;
-    for i in 0..k {
-        let dist = dijkstra(crossings, &roads, stops[i], &mut heap);
-        for j in 0..k {
-            between[i * k + j] = dist[stops[j] as usize];
-        }
+    for &start in &stops {
+        let dist = dijkstra(&city, start);
+        between.push(stops.iter().map(|&stop| dist[stop]).collect::<Vec<i64>>());
         for x in dist {
             all = (all * 31 + x) % 1_000_000_007;
         }
@@ -461,26 +433,26 @@ fn main() {
     println!("time 1 {}", t.elapsed().as_secs_f64());
 
     let t = Instant::now();
-    println!("2 best tour {}", best_tour(k, &between));
+    println!("2 best tour {}", best_tour(&between));
     println!("time 2 {}", t.elapsed().as_secs_f64());
 
     let t = Instant::now();
-    let (layers, width) = (60i64, 60i64);
-    let nodes = layers * width + 2;
-    let mut pipes = Roads::new(nodes as usize);
+    let (layers, width) = (60, 60);
+    let depot = layers * width;
+    let airport = depot + 1;
+    let mut pipes: Vec<Vec<Pipe>> = (0..depot + 2).map(|_| Vec::new()).collect();
     for i in 0..width {
-        pipes.add_pipe(nodes - 2, i, 1_000_000);
-        pipes.add_pipe(nodes - 3 - i, nodes - 1, 1_000_000);
+        add_pipe(&mut pipes, depot, i, 1_000_000);
+        add_pipe(&mut pipes, depot - 1 - i, airport, 1_000_000);
     }
     for layer in 0..layers - 1 {
         for i in 0..width * 12 {
             let a = layer * width + i % width;
-            let b = (layer + 1) * width + random(seed, width);
-            pipes.add_pipe(a, b, 1 + random(seed, 1000));
+            let b = (layer + 1) * width + random(seed, width as i64) as usize;
+            add_pipe(&mut pipes, a, b, 1 + random(seed, 1000));
         }
     }
-    let n = nodes as usize;
-    println!("3 max flow {}", max_flow(n, &mut pipes, n - 2, n - 1));
+    println!("3 max flow {}", max_flow(&mut pipes, depot, airport));
     println!("time 3 {}", t.elapsed().as_secs_f64());
 
     let t = Instant::now();

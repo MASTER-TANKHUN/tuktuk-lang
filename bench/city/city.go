@@ -1,4 +1,4 @@
-// The same program as city.tuk, step by step.
+// The same algorithms as city.tuk, with the roads and pipes as chains in flat lists.
 package main
 
 import (

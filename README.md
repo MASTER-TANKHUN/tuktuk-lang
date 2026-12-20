@@ -90,7 +90,7 @@ compiling the program. Lower is better; run `python bench/run.py` to repeat it.
 AVX2. The Rust program is written with the same indexed loops. Rewritten with iterators it takes 0.035 s,
 and 0.020 s when Rust may use AVX2 as well.
 
-A larger program with seven algorithms, [city.tuk](bench/city/city.tuk), takes 0.226 s, compared with 0.191 s
+A larger program with seven algorithms, [city.tuk](bench/city/city.tuk), takes 0.188 s, compared with 0.145 s
 in Rust. Run `python bench/city/run.py` to repeat it.
 
 ## Known limits

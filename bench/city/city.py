@@ -4,6 +4,7 @@ import time
 
 sys.setrecursionlimit(10_000)
 START = time.perf_counter()
+FAR = 1_000_000_000_000
 
 
 def clock():
@@ -18,9 +19,9 @@ def random(seed, limit):
 # ---- 1. shortest paths
 
 
-def heap_push(heap, size, value):
-    i = size[0]
-    size[0] += 1
+def heap_push(heap, value):
+    heap.append(value)
+    i = len(heap) - 1
     while i > 0:
         parent = (i - 1) // 2
         if heap[parent] <= value:
@@ -30,11 +31,12 @@ def heap_push(heap, size, value):
     heap[i] = value
 
 
-def heap_pop(heap, size):
+def heap_pop(heap):
+    value = heap.pop()
+    n = len(heap)
+    if n == 0:
+        return value
     top = heap[0]
-    size[0] -= 1
-    n = size[0]
-    value = heap[n]
     i = 0
     while True:
         child = 2 * i + 1
@@ -50,41 +52,30 @@ def heap_pop(heap, size):
     return top
 
 
-def add_road(first, next, to, cost, a, b, c):
-    to.append(b)
-    cost.append(c)
-    next.append(first[a])
-    first[a] = len(to) - 1
-
-
-def dijkstra(n, first, next, to, cost, start, heap):
-    far = 1_000_000_000_000
-    dist = [far] * n
-    size = [0]
+def dijkstra(city, start):
+    n = len(city)
+    dist = [FAR] * n
     dist[start] = 0
-    heap_push(heap, size, start)
-    while size[0] > 0:
-        key = heap_pop(heap, size)
+    queue = [start]
+    while queue:
+        key = heap_pop(queue)
         u = key % n
         d = key // n
         if d > dist[u]:
             continue
-        e = first[u]
-        while e >= 0:
-            v = to[e]
-            through = d + cost[e]
-            if through < dist[v]:
-                dist[v] = through
-                heap_push(heap, size, through * n + v)
-            e = next[e]
+        for to, cost in city[u]:
+            through = d + cost
+            if through < dist[to]:
+                dist[to] = through
+                heap_push(queue, through * n + to)
     return dist
 
 
 # ---- 2. best tour
 
 
-def best_tour(k, d):
-    far = 1_000_000_000_000
+def best_tour(d):
+    k = len(d)
     bit = [1] * (k + 1)
     for i in range(k):
         bit[i + 1] = bit[i] * 2
@@ -93,88 +84,75 @@ def best_tour(k, d):
     for set in range(sets):
         for j in range(k):
             has[set * k + j] = set // bit[j] % 2 == 1
-    best = [far] * (sets * k)
+    best = [FAR] * (sets * k)
     best[k] = 0
     for set in range(1, sets):
         for last in range(k):
             so_far = best[set * k + last]
-            if so_far == far:
+            if so_far == FAR:
                 continue
             for stop in range(k):
                 if has[set * k + stop]:
                     continue
                 at = (set + bit[stop]) * k + stop
-                total = so_far + d[last * k + stop]
-                if total < best[at]:
-                    best[at] = total
-    answer = far
+                best[at] = min(best[at], so_far + d[last][stop])
+    answer = FAR
     for last in range(1, k):
-        answer = min(answer, best[(sets - 1) * k + last] + d[last * k])
+        answer = min(answer, best[(sets - 1) * k + last] + d[last][0])
     return answer
 
 
 # ---- 3. max flow
 
 
-def add_pipe(first, next, to, room, a, b, c):
-    add_road(first, next, to, room, a, b, c)
-    add_road(first, next, to, room, b, a, 0)
+# A pipe is [to, room, back].
+def add_pipe(pipes, a, b, room):
+    pipes[a].append([b, room, len(pipes[b])])
+    pipes[b].append([a, 0, len(pipes[a]) - 1])
 
 
-def find_levels(first, next, to, room, level, queue, s, t):
-    for i in range(len(level)):
-        level[i] = -1
+def find_levels(pipes, s):
+    level = [-1] * len(pipes)
     level[s] = 0
-    queue[0] = s
+    queue = [s]
     read = 0
-    write = 1
-    while read < write:
+    while read < len(queue):
         u = queue[read]
         read += 1
-        e = first[u]
-        while e >= 0:
-            v = to[e]
-            if room[e] > 0 and level[v] < 0:
-                level[v] = level[u] + 1
-                queue[write] = v
-                write += 1
-            e = next[e]
-    return level[t] >= 0
+        for to, room, _ in pipes[u]:
+            if room > 0 and level[to] < 0:
+                level[to] = level[u] + 1
+                queue.append(to)
+    return level
 
 
-def send(u, t, amount, now, next, to, room, level):
+def send(pipes, now, level, u, t, amount):
     if u == t:
         return amount
-    while now[u] >= 0:
-        e = now[u]
-        v = to[e]
-        if room[e] > 0 and level[v] == level[u] + 1:
-            sent = send(v, t, min(amount, room[e]), now, next, to, room, level)
+    while now[u] < len(pipes[u]):
+        to, room, back = pipes[u][now[u]]
+        if room > 0 and level[to] == level[u] + 1:
+            sent = send(pipes, now, level, to, t, min(amount, room))
             if sent > 0:
-                room[e] -= sent
-                if e % 2 == 0:
-                    room[e + 1] += sent
-                else:
-                    room[e - 1] += sent
+                pipes[u][now[u]][1] -= sent
+                pipes[to][back][1] += sent
                 return sent
-        now[u] = next[e]
+        now[u] += 1
     return 0
 
 
-def max_flow(n, first, next, to, room, s, t):
-    level = [0] * n
-    queue = [0] * n
-    now = [0] * n
+def max_flow(pipes, s, t):
     total = 0
-    while find_levels(first, next, to, room, level, queue, s, t):
-        for i in range(n):
-            now[i] = first[i]
+    while True:
+        level = find_levels(pipes, s)
+        if level[t] < 0:
+            return total
+        now = [0] * len(pipes)
         while True:
-            sent = send(s, t, 1_000_000_000, now, next, to, room, level)
+            sent = send(pipes, now, level, s, t, 1_000_000_000)
             if sent == 0:
                 break
             total += sent
-    return total
 
 
 # ---- 4. traffic jams
@@ -359,51 +337,43 @@ def main():
     seed = [20261215]
     t = clock()
     crossings = 20_000
-    roads = 60_000
-    first = [-1] * crossings
-    next, to, cost = [], [], []
-    for i in range(1, crossings + roads):
-        a = i - 1
-        b = i
-        if i >= crossings:
-            a = random(seed, crossings)
-            b = random(seed, crossings)
-        c = 1 + random(seed, 1000)
-        add_road(first, next, to, cost, a, b, c)
-        add_road(first, next, to, cost, b, a, c)
-    k = 16
-    stops = [random(seed, crossings) for _ in range(k)]
-    heap = [0] * (len(to) + 1)
-    between = [0] * (k * k)
+    city = [[] for _ in range(crossings)]
+    for i in range(1, crossings + 60_000):
+        a = i - 1 if i < crossings else random(seed, crossings)
+        b = i if i < crossings else random(seed, crossings)
+        cost = 1 + random(seed, 1000)
+        city[a].append((b, cost))
+        city[b].append((a, cost))
+    stops = [random(seed, crossings) for _ in range(16)]
+    between = []
     all = 0
-    for i in range(k):
-        dist = dijkstra(crossings, first, next, to, cost, stops[i], heap)
-        for j in range(k):
-            between[i * k + j] = dist[stops[j]]
+    for start in stops:
+        dist = dijkstra(city, start)
+        between.append([dist[stop] for stop in stops])
         for x in dist:
             all = (all * 31 + x) % 1_000_000_007
     print("1 shortest paths", all)
     print("time 1", clock() - t)
 
     t = clock()
-    print("2 best tour", best_tour(k, between))
+    print("2 best tour", best_tour(between))
     print("time 2", clock() - t)
 
     t = clock()
     layers = 60
     width = 60
-    nodes = layers * width + 2
-    pipe_first = [-1] * nodes
-    pipe_next, pipe_to, room = [], [], []
+    depot = layers * width
+    airport = depot + 1
+    pipes = [[] for _ in range(depot + 2)]
     for i in range(width):
-        add_pipe(pipe_first, pipe_next, pipe_to, room, nodes - 2, i, 1_000_000)
-        add_pipe(pipe_first, pipe_next, pipe_to, room, nodes - 3 - i, nodes - 1, 1_000_000)
+        add_pipe(pipes, depot, i, 1_000_000)
+        add_pipe(pipes, depot - 1 - i, airport, 1_000_000)
     for layer in range(layers - 1):
         for i in range(width * 12):
             a = layer * width + i % width
             b = (layer + 1) * width + random(seed, width)
-            add_pipe(pipe_first, pipe_next, pipe_to, room, a, b, 1 + random(seed, 1000))
-    print("3 max flow", max_flow(nodes, pipe_first, pipe_next, pipe_to, room, nodes - 2, nodes - 1))
+            add_pipe(pipes, a, b, 1 + random(seed, 1000))
+    print("3 max flow", max_flow(pipes, depot, airport))
     print("time 3", clock() - t)
 
     t = clock()

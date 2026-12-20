@@ -40,12 +40,17 @@ struct Pages {
     left: usize,
 }
 
-// shortcut: pages stay until the process ends, like the lists in them. A server needs the
-// memory of a finished task back.
 thread_local! {
+    /// Blocks that nobody gave back yet. Only counted in debug builds, where a program that ends
+    /// with any left has found a mistake in `ownership` or `codegen`.
+    static LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PAGES: UnsafeCell<Pages> = const {
         UnsafeCell::new(Pages { open: [null_mut(); SMALL / 8 + 1], empty: null_mut(), chunk: null_mut(), left: 0 })
     };
+}
+
+pub fn live() -> usize {
+    LIVE.get()
 }
 
 /// SAFETY, for every method: pages and blocks come only from this value, and `size` is a
@@ -154,6 +159,9 @@ impl Pages {
 /// again. `want` is above 0 and at most `isize::MAX - 7`.
 pub unsafe fn resize(old: *mut u8, had: usize, want: usize) -> *mut u8 {
     let (had, want) = (had.next_multiple_of(8), want.next_multiple_of(8));
+    if cfg!(debug_assertions) && had == 0 {
+        LIVE.set(LIVE.get() + 1);
+    }
     // SAFETY: both sizes are multiples of 8, so every layout is valid. Nothing called in here
     // reaches PAGES again.
     unsafe {
@@ -170,6 +178,28 @@ pub unsafe fn resize(old: *mut u8, had: usize, want: usize) -> *mut u8 {
             }
             new
         })
+    }
+}
+
+/// Gives back a block of `had` bytes.
+///
+/// # Safety
+/// `old` came from `resize` on this thread with `want` equal to `had`, and isn't used again.
+/// `had` is above 0.
+pub unsafe fn release(old: *mut u8, had: usize) {
+    let had = had.next_multiple_of(8);
+    // SAFETY: as in `resize`.
+    unsafe {
+        if cfg!(debug_assertions) {
+            LIVE.set(LIVE.get() - 1);
+            // Whoever still reads this block gets nonsense.
+            old.write_bytes(0xDD, had);
+        }
+        if had > SMALL {
+            dealloc(old, Layout::from_size_align_unchecked(had, 8));
+        } else {
+            PAGES.with(|pages| (*pages.get()).give_back(old, had));
+        }
     }
 }
 
@@ -212,9 +242,9 @@ mod tests {
 
     #[test]
     fn freed_blocks_and_empty_pages_are_used_again() {
-        // Moving a block to a large size frees the small one.
         let small = |size| unsafe { resize(null_mut(), 0, size) };
-        let free = |at, size| unsafe { resize(at, size, SMALL + 1) };
+        // Either way to give a block back: on its own, or by moving it to a larger one.
+        let free = |at, size| unsafe { if at as usize % 64 < 32 { release(at, size) } else { release(resize(at, size, 2 * SMALL), 2 * SMALL) } };
         let mut first: Vec<_> = (0..1000).map(|_| small(24)).collect();
         let left = pages_left();
         for _ in 0..50 {
@@ -222,10 +252,10 @@ mod tests {
         }
         assert_eq!(pages_left(), left, "one block at a time needs no more pages");
         // Full pages take blocks again once some of theirs are free.
-        first.iter_mut().step_by(2).for_each(|at| _ = free(*at, 24));
+        first.iter_mut().step_by(2).for_each(|at| free(*at, 24));
         first.iter_mut().step_by(2).for_each(|at| *at = small(24));
         assert_eq!(pages_left(), left, "every free block is found");
-        first.into_iter().for_each(|at| _ = free(at, 24));
+        first.into_iter().for_each(|at| free(at, 24));
         // The same memory now holds another size.
         (0..100).for_each(|_| _ = small(200));
         assert_eq!(pages_left(), left, "empty pages serve every size");

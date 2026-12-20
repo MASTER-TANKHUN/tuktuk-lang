@@ -2,7 +2,7 @@
 
 use crate::ast::{Op, Type};
 use crate::checker::{Builtin, TExpr, TFunction, TKind, TProgram, TStmt, TStruct};
-use crate::ownership::owns;
+use crate::ownership::{is_place, owns};
 use crate::runtime::{self, Failure};
 use cranelift::codegen::ir::{AliasRegion, AliasRegionData, BlockArg, MemFlagsData};
 use cranelift::codegen::inline::{Inline, InlineCommand};
@@ -10,7 +10,7 @@ use cranelift::codegen::ir::{ExternalName, FuncRef, Function, Inst, Opcode};
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Native code, kept until this is dropped.
 pub struct Compiled {
@@ -47,7 +47,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 18] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 20] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
@@ -61,7 +61,9 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         ("new_rows", runtime::new_rows as *const u8, &[i, i, i, i], Some(i)),
         ("new_copies", runtime::new_copies as *const u8, &[i, i, i, i], Some(i)),
         ("copy_list", runtime::copy_list as *const u8, &[i, i, i], Some(i)),
-        ("replace_list", runtime::replace_list as *const u8, &[i, i], None),
+        ("replace_list", runtime::replace_list as *const u8, &[i, i, i], None),
+        ("free_list", runtime::free_list as *const u8, &[i, i], None),
+        ("free_nested", runtime::free_nested as *const u8, &[i, i], None),
         ("push_row", runtime::push_row as *const u8, &[i, i, i, i], None),
         ("update_row", runtime::update_row as *const u8, &[i, i, i, i, i, i, types::F64, i], Some(i)),
         ("reset_buffer", runtime::reset_buffer as *const u8, &[i, i, i, i], Some(i)),
@@ -131,10 +133,13 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             var_params: &function.var_params,
             lenders: Vec::new(),
             scratch: &function.scratch,
+            borrowed: &function.borrowed,
+            moved: &function.moved,
+            owned: Vec::new(),
             headers,
             items,
         };
-        generator.function(function, lowest_stack);
+        generator.function(function, lowest_stack, index == program.main);
         let config = generator.module.target_config();
         generator.b.finalize(config);
         // Only expand small, directly recursive bodies. Keep the entry checks, and
@@ -221,6 +226,15 @@ fn tag(ty: &Type, structs: &Shapes) -> i64 {
     }
 }
 
+/// Lists that a block frees when it ends.
+#[derive(Clone)]
+struct Owned {
+    vars: Vec<Variable>,
+    ty: Type,
+    /// Some of them may have moved away, and then hold 0.
+    may_be_gone: bool,
+}
+
 struct Generator<'a> {
     b: FunctionBuilder<'a>,
     module: &'a mut JITModule,
@@ -238,9 +252,14 @@ struct Generator<'a> {
     /// The `var` parameters that aren't lists, each with where the caller keeps the value. They
     /// live in registers here, and go back when the function ends.
     lenders: Vec<(usize, Value)>,
-    scratch: &'a std::collections::HashSet<usize>,
-    /// Where `continue` and `break` go, innermost last.
-    loops: Vec<(Block, Block)>,
+    scratch: &'a HashSet<usize>,
+    borrowed: &'a HashSet<usize>,
+    moved: &'a HashSet<usize>,
+    /// The variables that own lists, for each open block. They are freed when it ends.
+    owned: Vec<Vec<Owned>>,
+    /// Where `continue` and `break` go, and how many blocks were open around the loop, innermost
+    /// last.
+    loops: Vec<(Block, Block, usize)>,
     /// Writing an item never changes a list's header, so the optimizer may keep headers in
     /// registers while a loop fills a list.
     headers: AliasRegion,
@@ -248,7 +267,7 @@ struct Generator<'a> {
 }
 
 impl Generator<'_> {
-    fn function(&mut self, function: &TFunction, lowest_stack: usize) {
+    fn function(&mut self, function: &TFunction, lowest_stack: usize, is_main: bool) {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
@@ -272,8 +291,13 @@ impl Generator<'_> {
             };
             self.set_words(local, &values);
         }
-        self.block(&function.body);
+        self.owned.push(Vec::new());
+        self.statements(&function.body);
         if function.returns == Type::Nothing {
+            // The end of the program frees everything at once, unless it is being watched.
+            if !is_main || cfg!(debug_assertions) {
+                self.free_owned(0);
+            }
             self.give_back();
             self.b.ins().return_(&[]);
         } else {
@@ -286,13 +310,23 @@ impl Generator<'_> {
     // ---- statements
 
     fn block(&mut self, body: &[TStmt]) {
+        self.owned.push(Vec::new());
+        if self.statements(body) {
+            self.free_owned(self.owned.len() - 1);
+        }
+        self.owned.pop();
+    }
+
+    /// Whether the end can be reached.
+    fn statements(&mut self, body: &[TStmt]) -> bool {
         for stmt in body {
             self.statement(stmt);
             // Nothing after these can run.
             if matches!(stmt, TStmt::Return(_) | TStmt::Break | TStmt::Continue) {
-                return;
+                return false;
             }
         }
+        true
     }
 
     /// Code can't be added after a jump, so whatever follows goes to a block nothing reaches.
@@ -445,13 +479,14 @@ impl Generator<'_> {
         match stmt {
             TStmt::Let(local, value) | TStmt::Set(local, value) if self.fields(&value.ty).is_some() => {
                 let values = self.values(value);
-                self.set_words(*local, &values);
+                self.store_local(*local, &values, &value.ty, matches!(stmt, TStmt::Set(..)));
             }
             // The caller's list has to change, not only the name for it here.
             TStmt::Set(local, value) if matches!(value.ty, Type::List(_)) && self.var_params.get(*local) == Some(&true) => {
                 let new = self.expr(value);
                 let list = self.b.use_var(self.var(*local));
-                self.call_runtime("replace_list", &[list, new]);
+                let kind = self.int(tag(&value.ty, self.structs));
+                self.call_runtime("replace_list", &[list, new, kind]);
             }
             TStmt::Let(local, value) | TStmt::Set(local, value) => {
                 let value = if let TKind::Repeat(item, count) = &value.kind && self.scratch.contains(local) {
@@ -465,11 +500,14 @@ impl Generator<'_> {
                 } else {
                     self.expr(value)
                 };
-                self.b.def_var(self.var(*local), value);
+                self.store_local(*local, &[value], &self.locals[*local], matches!(stmt, TStmt::Set(..)));
             }
             TStmt::SetField { local, field, value } => {
-                let value = self.expr(value);
-                self.b.def_var(self.vars[*local][*field], value);
+                let var = self.vars[*local][*field];
+                let new = self.expr(value);
+                let old = self.b.use_var(var);
+                self.free(&[old], &value.ty, self.moved.contains(local));
+                self.b.def_var(var, new);
             }
             TStmt::SetItem { list, index, field, op, value, line } => {
                 let item = self.item_type(list);
@@ -480,6 +518,12 @@ impl Generator<'_> {
                 // The value comes first, so its errors do too.
                 let address = self.item_address(list, index, &item, *line);
                 let offset = field.map_or(0, |field| 8 * field as i32);
+                let before = if owns(ty, self.shapes) {
+                    let tys = self.word_types(ty);
+                    tys.iter().enumerate().map(|(i, ty)| self.load_at(address, offset + 8 * i as i32, ty)).collect()
+                } else {
+                    Vec::new()
+                };
                 let values = match op {
                     None => values,
                     Some(op) => {
@@ -495,6 +539,11 @@ impl Generator<'_> {
                         self.b.ins().store(flags, values[0], address, 0);
                     }
                 }
+                self.free(&before, ty, false);
+            }
+            TStmt::Expr(expr) if owns(&expr.ty, self.shapes) => {
+                let values = self.values(expr);
+                self.free(&values, &expr.ty, false);
             }
             TStmt::Expr(expr) => {
                 self.call_or_value(expr);
@@ -604,7 +653,15 @@ impl Generator<'_> {
             }
             TStmt::ForEach { local, list, body } => {
                 let ty = &self.item_type(list);
+                let temporary = !is_place(list);
+                let list_ty = &list.ty;
                 let list = self.expr(list);
+                if temporary {
+                    // A `return` in the loop has to find it too.
+                    let var = self.b.declare_var(types::I64);
+                    self.b.def_var(var, list);
+                    self.owned.push(vec![Owned { vars: vec![var], ty: list_ty.clone(), may_be_gone: false }]);
+                }
                 // Nothing in the loop can change this list, so its length stays.
                 let len = self.header(list, runtime::LEN);
                 let index = self.b.declare_var(types::I64);
@@ -632,6 +689,10 @@ impl Generator<'_> {
                     |g, _| g.add_one(index),
                     body,
                 );
+                if temporary {
+                    self.free_owned(self.owned.len() - 1);
+                    self.owned.pop();
+                }
             }
             TStmt::Return(value) => {
                 match value {
@@ -640,15 +701,18 @@ impl Generator<'_> {
                         let fields = self.fields(&value.ty).expect("only a struct goes out this way");
                         let values = self.values(value);
                         self.store_fields(out, 0, &values, &fields);
+                        self.free_owned(0);
                         self.give_back();
                         self.b.ins().return_(&[]);
                     }
                     Some(value) => {
                         let value = self.expr(value);
+                        self.free_owned(0);
                         self.give_back();
                         self.b.ins().return_(&[value]);
                     }
                     None => {
+                        self.free_owned(0);
                         self.give_back();
                         self.b.ins().return_(&[]);
                     }
@@ -656,7 +720,8 @@ impl Generator<'_> {
                 self.unreachable_from_here();
             }
             TStmt::Break | TStmt::Continue => {
-                let (next, after) = *self.loops.last().expect("the checker requires a loop");
+                let (next, after, outside) = *self.loops.last().expect("the checker requires a loop");
+                self.free_owned(outside);
                 self.b.ins().jump(if matches!(stmt, TStmt::Break) { after } else { next }, &[]);
                 self.unreachable_from_here();
             }
@@ -678,7 +743,7 @@ impl Generator<'_> {
 
         self.b.switch_to_block(start);
         before(self);
-        self.loops.push((next, after));
+        self.loops.push((next, after, self.owned.len()));
         self.block(body);
         self.loops.pop();
         self.b.ins().jump(next, &[]);
@@ -755,6 +820,78 @@ impl Generator<'_> {
         for (i, &value) in values.iter().enumerate() {
             self.b.def_var(self.vars[local][i], value);
         }
+    }
+
+    /// A variable gets a value. `Set` frees the one it had before.
+    fn store_local(&mut self, local: usize, values: &[Value], ty: &Type, again: bool) {
+        if owns(ty, self.shapes) && !self.borrowed.contains(&local) && !self.scratch.contains(&local) {
+            let vars = self.vars[local].clone();
+            let may_be_gone = self.moved.contains(&local);
+            if again {
+                let before: Vec<Value> = vars.iter().map(|&var| self.b.use_var(var)).collect();
+                self.free(&before, ty, may_be_gone);
+            } else {
+                let block = self.owned.last_mut().expect("there is always an open block");
+                block.push(Owned { vars, ty: ty.clone(), may_be_gone });
+            }
+        }
+        self.set_words(local, values);
+    }
+
+    /// Frees what the blocks from number `from` on own, as they end.
+    fn free_owned(&mut self, from: usize) {
+        for Owned { vars, ty, may_be_gone } in self.owned[from..].concat().into_iter().rev() {
+            let values: Vec<Value> = vars.into_iter().map(|var| self.b.use_var(var)).collect();
+            self.free(&values, &ty, may_be_gone);
+        }
+    }
+
+    /// Frees the lists in a value that has no place any more.
+    fn free(&mut self, values: &[Value], ty: &Type, may_be_gone: bool) {
+        for (&list, ty) in values.iter().zip(&self.word_types(ty)) {
+            let Type::List(item) = ty else { continue };
+            let after = may_be_gone.then(|| {
+                let [there, after] = [(); 2].map(|()| self.b.create_block());
+                self.b.ins().brif(list, there, &[], after, &[]);
+                self.b.switch_to_block(there);
+                after
+            });
+            if owns(item, self.shapes) {
+                let kind = self.int(tag(ty, self.structs));
+                self.call_runtime("free_nested", &[list, kind]);
+            } else {
+                let size = self.int(self.item_size(item));
+                self.call_runtime("free_list", &[list, size]);
+            }
+            if let Some(after) = after {
+                self.b.ins().jump(after, &[]);
+                self.b.switch_to_block(after);
+            }
+        }
+    }
+
+    /// Frees a value that was only needed for a moment, unless it belongs to a variable.
+    fn free_temporary(&mut self, expr: &TExpr, values: &[Value]) {
+        if owns(&expr.ty, self.shapes) && !is_place(expr) {
+            self.free(values, &expr.ty, false);
+        }
+    }
+
+    /// The words of a variable or field that hands its lists over.
+    fn hand_over(&mut self, place: &TExpr) -> Vec<Value> {
+        let values = self.values(place);
+        let vars = match &place.kind {
+            TKind::Local(local) => self.vars[*local].clone(),
+            TKind::Field(base, field) if let TKind::Local(local) = base.kind => vec![self.vars[local][*field]],
+            _ => unreachable!("only a variable or one of its fields moves"),
+        };
+        for (var, ty) in vars.into_iter().zip(self.word_types(&place.ty)) {
+            if matches!(ty, Type::List(_)) {
+                let gone = self.int(0);
+                self.b.def_var(var, gone);
+            }
+        }
+        values
     }
 
     /// The types of a struct's fields, or `None` for any other type.
@@ -879,16 +1016,15 @@ impl Generator<'_> {
                 found.into_iter().map(|value| value.expect("the checker requires every field")).collect()
             }
             TKind::Call(index, args) => self.call_user(*index, args, &expr.ty),
-            TKind::Move(inner) => self.values(inner),
-            TKind::Copy(inner) => {
-                let values = self.values(inner);
-                values.into_iter().zip(&fields).map(|(value, ty)| self.copy(value, ty, expr.line)).collect()
-            }
+            TKind::Move(inner) => self.hand_over(inner),
+            TKind::Copy(inner) => self.copy_of(inner),
             TKind::Index(list, index) => {
-                let list = self.expr(list);
+                let from = self.expr(list);
                 let index = self.expr(index);
-                let address = self.item_address(list, index, &expr.ty, expr.line);
-                self.load_fields(address, &fields)
+                let address = self.item_address(from, index, &expr.ty, expr.line);
+                let values = self.load_fields(address, &fields);
+                self.free_temporary(list, &[from]);
+                values
             }
             TKind::Builtin(Builtin::Pop, args) => {
                 let address = self.pop(&args[0], expr.line);
@@ -919,11 +1055,16 @@ impl Generator<'_> {
         });
         let mut values: Vec<Value> = slot.map(|slot| self.b.ins().stack_addr(types::I64, slot, 0)).into_iter().collect();
         let mut lent = Vec::new();
+        let mut temporary = Vec::new();
         for arg in args {
             match &arg.kind {
                 TKind::Var(place) if !matches!(place.ty, Type::List(_)) => values.push(self.lend(place, &mut lent)),
                 TKind::Var(list) => values.push(self.expr(list)),
-                _ => values.extend(self.values(arg)),
+                _ => {
+                    let words = self.values(arg);
+                    values.extend(&words);
+                    temporary.push((arg, words));
+                }
             }
         }
         // Arguments belong to the caller. Restore it even for void and recursive calls.
@@ -937,6 +1078,9 @@ impl Generator<'_> {
         };
         for (place, slot, item) in lent {
             self.take_back(place, slot, item);
+        }
+        for (arg, words) in temporary {
+            self.free_temporary(arg, &words);
         }
         match (fields, slot) {
             (Some(fields), Some(slot)) => {
@@ -997,6 +1141,27 @@ impl Generator<'_> {
         }
     }
 
+    /// The words of a new value like the one in this place.
+    fn copy_of(&mut self, place: &TExpr) -> Vec<Value> {
+        // A list that nobody keeps has to stay until its item is copied.
+        let (words, temporary) = match &place.kind {
+            TKind::Index(list, index) if !is_place(list) => {
+                let from = self.expr(list);
+                let index = self.expr(index);
+                let address = self.item_address(from, index, &place.ty, place.line);
+                let tys = self.word_types(&place.ty);
+                (self.load_fields(address, &tys), Some((list, from)))
+            }
+            _ => (self.values(place), None),
+        };
+        let tys = self.word_types(&place.ty);
+        let copies = words.into_iter().zip(&tys).map(|(word, ty)| self.copy(word, ty, place.line)).collect();
+        if let Some((list, from)) = temporary {
+            self.free_temporary(list, &[from]);
+        }
+        copies
+    }
+
     /// A list of its own with the same items. Other values are copies already.
     fn copy(&mut self, value: Value, ty: &Type, line: u32) -> Value {
         if !matches!(ty, Type::List(_)) {
@@ -1015,11 +1180,8 @@ impl Generator<'_> {
             TKind::Bool(b) => self.b.ins().iconst(types::I8, i64::from(*b)),
             TKind::Text(text) => self.int(runtime::new_text(text.clone())),
             TKind::Local(local) => self.b.use_var(self.var(*local)),
-            TKind::Move(inner) => self.expr(inner),
-            TKind::Copy(inner) => {
-                let value = self.expr(inner);
-                self.copy(value, &expr.ty, expr.line)
-            }
+            TKind::Move(inner) => self.hand_over(inner)[0],
+            TKind::Copy(inner) => self.copy_of(inner)[0],
             TKind::Var(_) => unreachable!("only a call has these, and `call_user` handles them"),
             TKind::Negate(inner) => {
                 let value = self.expr(inner);
@@ -1064,19 +1226,32 @@ impl Generator<'_> {
             TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).first().copied(),
             TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
             TKind::Index(list, index) => {
-                let list = self.expr(list);
+                let from = self.expr(list);
                 let index = self.expr(index);
-                let address = self.item_address(list, index, &expr.ty, expr.line);
-                self.load_item(address, &expr.ty)
+                let address = self.item_address(from, index, &expr.ty, expr.line);
+                let value = self.load_item(address, &expr.ty);
+                self.free_temporary(list, &[from]);
+                value
             }
             // Only the field it needs, straight from the list.
             TKind::Field(base, field) if let TKind::Index(list, index) = &base.kind => {
-                let list = self.expr(list);
+                let from = self.expr(list);
                 let index = self.expr(index);
-                let address = self.item_address(list, index, &base.ty, base.line);
-                self.load_at(address, 8 * *field as i32, &expr.ty)
+                let address = self.item_address(from, index, &base.ty, base.line);
+                let value = self.load_at(address, 8 * *field as i32, &expr.ty);
+                self.free_temporary(list, &[from]);
+                value
             }
-            TKind::Field(base, field) => self.values(base)[*field],
+            TKind::Field(base, field) => {
+                let values = self.values(base);
+                if !is_place(base) {
+                    // The other fields have no place any more.
+                    for (i, ty) in self.word_types(&base.ty).iter().enumerate().filter(|(i, _)| i != field) {
+                        self.free(&values[i..=i], ty, false);
+                    }
+                }
+                values[*field]
+            }
             TKind::Construct(_) => unreachable!("a struct has several values, which `values` gives"),
             TKind::List(values) if let Some(fields) = self.fields(&self.item_type(expr)) => {
                 let (len, zero, line) = (self.int(values.len() as i64), self.int(0), self.int(expr.line.into()));
@@ -1114,7 +1289,9 @@ impl Generator<'_> {
                 let count = self.expr(count);
                 let kind = self.int(tag(&value.ty, self.structs));
                 let line = self.int(expr.line.into());
-                return self.call_runtime("new_copies", &[count, fill, kind, line]);
+                let list = self.call_runtime("new_copies", &[count, fill, kind, line]);
+                self.free_temporary(value, &values);
+                return list;
             }
             TKind::Repeat(value, count) if let Some(fields) = self.fields(&value.ty) => {
                 let values = self.values(value);
@@ -1152,23 +1329,24 @@ impl Generator<'_> {
     fn builtin(&mut self, builtin: Builtin, args: &[TExpr], line: u32) -> Option<Value> {
         match builtin {
             Builtin::Print | Builtin::Str => {
+                let values = self.values(&args[0]);
                 let value = match self.fields(&args[0].ty) {
-                    Some(fields) => {
-                        let values = self.values(&args[0]);
-                        self.spill(&values, &fields)
-                    }
-                    None => self.bits(&args[0]),
+                    Some(fields) => self.spill(&values, &fields),
+                    None => self.pack(values[0], &args[0].ty),
                 };
                 let kind = self.int(tag(&args[0].ty, self.structs));
-                self.call_runtime(if builtin == Builtin::Print { "print" } else { "to_text" }, &[value, kind])
+                let text = self.call_runtime(if builtin == Builtin::Print { "print" } else { "to_text" }, &[value, kind]);
+                self.free_temporary(&args[0], &values);
+                text
             }
             Builtin::Len => {
                 let value = self.expr(&args[0]);
                 if args[0].ty == Type::Text {
-                    self.call_runtime("text_len", &[value])
-                } else {
-                    Some(self.header(value, runtime::LEN))
+                    return self.call_runtime("text_len", &[value]);
                 }
+                let len = self.header(value, runtime::LEN);
+                self.free_temporary(&args[0], &[value]);
+                Some(len)
             }
             Builtin::Push => {
                 let list = self.expr(&args[0]);

@@ -310,6 +310,28 @@ fn a_name_for_part_of_a_list_keeps_what_it_saw() {
 }
 
 #[test]
+fn a_list_stays_while_anything_still_needs_it() {
+    let start = "struct B { items: [int], n: int }\nfn total(g: [[int]]) -> int { var t = 0; for r in g { for x in r { t += x } }; return t }\nfn both(l: [int], n: int) -> int { return len(l) * 100 + n }\nfn make(n: int) -> [int] { return [n; n] }\nfn grid() -> [[int]] { return [[1, 2], [3]] }\nfn boxed(n: int) -> B { return B(items: make(n), n: n) }\n";
+    let program = |body: &str, expected: &str| prints(&format!("{start}{body}"), expected);
+    // One part of a statement is held while a later part uses the list for the last time.
+    program("fn f() -> int { let a = [1, 2, 3]; return both(a, total([a])) }\nprint(f())", "306");
+    program("fn f() -> int { let a = [1, 2, 0]; return a[total([a]) - 1] }\nprint(f())", "0");
+    program("fn f() { var a = [1, 2]; a[1] = total([a]); var g = [[5], a]; g[0][0] = total(g) }\nfn h() { var a = [1, 2]; a[1] = total([a]) }\nf()\nh()\nprint(total([[1], [2]]))", "3");
+    program("fn f() -> [[int]] { let a = [1]; return [a, [total([a, a])], a] }\nprint(f())", "[[1], [2], [1]]");
+    program("fn f() -> int { let g = [[1, 2], [3]]; return total([g[0]; total([g[1]]) - 1]) }\nprint(f())", "6");
+    // A list that went somewhere in one round or on one path is there in the next, and on the other.
+    program("let a = [1, 2]\nvar out: [[int]] = []\nfor i in 0..4 {\n  if i == 1 { push(out, a); continue }\n  if i == 3 { push(out, a); break }\n  print(len(a))\n}\nprint(out)", "2\n2\n[[1, 2], [1, 2]]");
+    program("fn f(c: bool) -> [[int]] {\n  let a = [1]\n  var out: [[int]] = []\n  push(out, a)\n  let b = if c { [0] } else { a }\n  push(out, b)\n  if c { push(out, b) } else { return out }\n  return out\n}\nprint(\"{f(true)} {f(false)}\")", "[[1], [0], [0]] [[1], [1]]");
+    program("fn f(n: int) -> int {\n  var kept = [n]\n  var i = 0\n  while i < n {\n    i += 1\n    let now = kept\n    if i % 2 == 0 { kept = [i, len(now)]; continue }\n    for x in now { if x == 3 { return total([now, kept]) } }\n    kept = now\n    push(kept, i)\n  }\n  return total([kept])\n}\nprint(\"{f(0)} {f(1)} {f(4)} {f(9)}\")", "0 2 7 14");
+    // What a `var` parameter holds goes back, whole, also when it was the answer.
+    program("fn f(var b: B) -> [int] { return b.items }\nfn g(var b: B) -> B { b.n += 1; return b }\nvar b = B(items: [1], n: 1)\nvar x = f(var b)\npush(x, 2)\nvar c = g(var b)\npush(c.items, 3)\nprint(\"{b} {x} {c}\")", "B(items: [1], n: 2) [1, 2] B(items: [1, 3], n: 2)");
+    // Values that nothing keeps: an item, a field, a length and a loop, also left early.
+    program("print(\"{grid()[0][1]} {grid()[0]} {boxed(3).items} {boxed(2).n} {boxed(2).items[1]} {len(make(4))} {len(grid()[0])} {[boxed(1), boxed(2)][1].items}\")\ngrid()\nboxed(2)\nvar g = grid()\npop(g)\nfn find(n: int) -> int { for r in grid() { for x in r { if x == n { return len(r) } } }; return -1 }\nfor r in grid() { for x in make(3) { if x == 3 { break } }; if len(r) == 2 { continue }; print(r) }\nprint(\"{find(2)} {find(3)} {find(9)} {g}\")", "2 [1, 2] [3, 3, 3] 2 2 4 2 [2, 2]\n[3]\n2 1 -1 [[1, 2]]");
+    // Deeper than any stack.
+    program("struct N { kids: [N] }\nfn f(n: int) -> int {\n  var at = N(kids: [])\n  for i in 0..n { at = N(kids: [at]) }\n  var other = at\n  at.kids = []\n  var left = 0\n  while len(other.kids) > 0 { let next = pop(other.kids); other = next; left += 1 }\n  return left\n}\nprint(f(300_000))", "300000");
+}
+
+#[test]
 fn a_var_parameter_is_the_callers_value() {
     prints("struct P { x: int, on: bool, items: [int] }\nfn all(var i: int, var f: float, var b: bool, var t: text, var l: [int], var p: P) {\n  i += 1; f *= 2.0; b = not b; t = t + \"!\"; l = [i]; push(l, 5); p.x = i; p.on = true; push(p.items, i)\n}\nvar i = 1; var f = 1.5; var b = true; var t = \"longer than seven\"; var l = [0]; var p = P(x: 0, on: false, items: [])\nall(var i, var f, var b, var t, var l, var p)\nprint(\"{i} {f} {b} {t} {l} {p}\")\nvar is = [1, 2]; var fs = [1.5]; var bs = [true, true, true]; var ts = [\"a\"]; var ls = [[1], [2]]; var ps = [p, p]\nall(var is[1], var fs[0], var bs[1], var ts[0], var ls[0], var ps[1])\nprint(\"{is} {fs} {bs} {ts} {ls} {ps}\")\nvar qs = ps; var rs = ps\nall(var ps[0].x, var fs[0], var qs[0].on, var ts[0], var rs[0].items, var p)\nprint(\"{ps[0]} {qs[0]} {rs[0]}\")",
         "2 3.0 false longer than seven! [2, 5] P(x: 2, on: true, items: [2])\n[1, 3] [3.0] [true, false, true] [\"a!\"] [[3, 5], [2]] [P(x: 2, on: true, items: [2]), P(x: 3, on: true, items: [2, 3])]\nP(x: 3, on: true, items: [2]) P(x: 2, on: false, items: [2]) P(x: 2, on: true, items: [3, 5])");

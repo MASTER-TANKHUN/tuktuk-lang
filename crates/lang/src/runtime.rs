@@ -3,8 +3,8 @@
 //! Every value travels as 64 bits: an int, the bits of a float, 0 or 1 for a bool, or a
 //! tagged text handle or list pointer. The checker has already verified the type.
 //!
-//! shortcut: lists and long texts accumulate during a run. They must be freed before Tuktuk
-//! can run anything that stays open, such as a server.
+//! shortcut: long texts accumulate during a run. They must be freed before Tuktuk can run
+//! anything that stays open, such as a server.
 
 use crate::error::json_text;
 use crate::memory;
@@ -463,10 +463,42 @@ pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
     list as i64
 }
 
-/// Gives the list at `target` the items of `source`, which nothing else uses.
-pub extern "C" fn replace_list(target: i64, source: i64) {
-    // SAFETY: both are lists with the same type of items.
-    unsafe { *(target as *mut List<u8>) = std::ptr::read(source as *const List<u8>) }
+/// Frees a list whose items, of `size` bytes each, hold no lists.
+pub extern "C" fn free_list(list: i64, size: i64) {
+    // SAFETY: the list has one owner, which gives it up here. The size is the one it was made with.
+    unsafe {
+        let List { items, capacity, .. } = std::ptr::read(list as *const List<u8>);
+        if capacity > 0 {
+            memory::release(items, capacity * size as usize);
+        }
+        memory::release(list as *mut u8, size_of::<List<u8>>());
+    }
+}
+
+/// Frees a list and every list inside it, one after another rather than each inside the last,
+/// because they can be nested without end.
+pub extern "C" fn free_nested(list: i64, tag: i64) {
+    let mut todo = vec![(list, tag)];
+    while let Some((list, tag)) = todo.pop() {
+        let (size, inside) = item_shape(tag - LIST);
+        // SAFETY: the tag says what the list holds. Each list inside is read once, just before the
+        // memory it is in goes away.
+        unsafe {
+            let List { items, len, .. } = std::ptr::read(list as *const List<u8>);
+            for &(offset, tag) in &inside {
+                todo.extend((0..len).map(|i| (*items.add(i * size + offset).cast::<i64>(), tag)));
+            }
+        }
+        free_list(list, size as i64);
+    }
+}
+
+/// Gives the list at `target` the items of `source`, which nothing else uses, and frees what it
+/// had before.
+pub extern "C" fn replace_list(target: i64, source: i64, tag: i64) {
+    // SAFETY: both are lists with the same type of items, and they are never the same one.
+    unsafe { std::ptr::swap_nonoverlapping(target as *mut List<u8>, source as *mut List<u8>, 1) };
+    free_nested(source, tag);
 }
 
 /// Only for a full list, like `push_row`: compiled code writes the item itself while there is room.

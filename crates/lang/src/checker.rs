@@ -30,6 +30,8 @@ pub struct TFunction {
     pub scratch: HashSet<usize>,
     /// Locals that only look at a list some other variable owns (see `ownership`).
     pub borrowed: HashSet<usize>,
+    /// Locals that hand their list over somewhere, so it may be gone when they end.
+    pub moved: HashSet<usize>,
     pub line: u32,
 }
 
@@ -224,6 +226,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         var_params: Vec::new(),
         scratch: main.scratch,
         borrowed: HashSet::new(),
+        moved: HashSet::new(),
         line: 1,
     });
     let fields = |def: &StructDef| def.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
@@ -287,6 +290,7 @@ impl<'a> Checker<'a> {
             // functions and the non-callable top level satisfy this proof.
             scratch: if self.calls_user { HashSet::new() } else { self.scratch },
             borrowed: HashSet::new(),
+            moved: HashSet::new(),
             body,
             line: self.lines.line(function.span.start),
         };

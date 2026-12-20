@@ -43,6 +43,7 @@ pub fn settle(function: &mut TFunction, structs: &[TStruct]) {
     pass.live = pass.returned.clone();
     pass.deciding = false;
     pass.block(&mut function.body);
+    function.moved = pass.moved;
 }
 
 /// Finds each variable that could borrow, with the variables it would borrow from.
@@ -73,7 +74,7 @@ fn find_sources(body: &[TStmt], pass: &mut Pass) {
 }
 
 /// Reading this gives a list that stays where it is, instead of a new one.
-fn is_place(expr: &TExpr) -> bool {
+pub fn is_place(expr: &TExpr) -> bool {
     match &expr.kind {
         TKind::Local(_) => true,
         TKind::Index(base, _) | TKind::Field(base, _) => is_place(base),
@@ -147,6 +148,7 @@ struct Pass<'a> {
     spoiled: Locals,
     /// What each borrowing variable looks into.
     sources: HashMap<usize, Vec<usize>>,
+    moved: Locals,
     /// Needed after the current point.
     live: Locals,
     /// What is needed after `continue` and after `break`, innermost loop last.
@@ -164,6 +166,7 @@ impl Pass<'_> {
             candidates: Locals::new(),
             spoiled: Locals::new(),
             sources: HashMap::new(),
+            moved: Locals::new(),
             live: Locals::new(),
             loops: Vec::new(),
         }
@@ -307,9 +310,10 @@ impl Pass<'_> {
             _ => None,
         };
         let owned = |local: usize| !self.lent.contains(&local) && !self.sources.contains_key(&local);
-        let moves = whole.is_some_and(|local| owned(local) && !self.is_needed(local));
+        let moves = whole.filter(|&local| owned(local) && !self.is_needed(local));
+        self.moved.extend(moves);
         self.look(expr);
-        self.wrap(expr, if moves { TKind::Move } else { TKind::Copy });
+        self.wrap(expr, if moves.is_some() { TKind::Move } else { TKind::Copy });
     }
 
     fn wrap(&self, expr: &mut TExpr, kind: fn(Box<TExpr>) -> TKind) {
@@ -322,6 +326,7 @@ impl Pass<'_> {
 
     /// This value is only read. Where one part is held while a later part runs, `hold` comes first.
     fn look(&mut self, expr: &mut TExpr) {
+        let plain = !self.owns(&expr.ty);
         match &mut expr.kind {
             TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) => {}
             TKind::Local(local) => {
@@ -329,7 +334,16 @@ impl Pass<'_> {
                     self.live.insert(*local);
                 }
             }
-            TKind::Negate(inner) | TKind::Not(inner) | TKind::Var(inner) | TKind::Field(inner, _) => self.look(inner),
+            TKind::Field(base, _) => match &mut base.kind {
+                // Only the number is read, so the item needs no copy even if its list goes away.
+                TKind::Index(list, index) if plain => {
+                    self.hold(list);
+                    self.look(index);
+                    self.look(list);
+                }
+                _ => self.look(base),
+            },
+            TKind::Negate(inner) | TKind::Not(inner) | TKind::Var(inner) => self.look(inner),
             TKind::Binary(_, left, right) => {
                 self.look(right);
                 self.look(left);
@@ -339,7 +353,7 @@ impl Pass<'_> {
                 self.look(index);
                 self.look(list);
                 // The item would be gone together with a list that nobody keeps.
-                if !is_place(list) && self.owns(&expr.ty) {
+                if !is_place(list) && !plain {
                     self.wrap(expr, TKind::Copy);
                 }
             }

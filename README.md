@@ -95,8 +95,8 @@ in Rust. Run `python bench/city/run.py` to repeat it.
 
 ## Known limits
 
-- Long texts and most lists are never freed while a program runs. Only a list made with `[value; count]`
-  inside a loop and not kept anywhere else reuses its memory. This is the next thing to fix.
+- Texts longer than 7 bytes are never freed while a program runs. Lists are, as soon as nothing can use
+  them any more.
 - No maps, modules or file access yet. A struct can't hold another struct directly.
 - Only tested on 64-bit Windows.
 
@@ -104,7 +104,7 @@ in Rust. Run `python bench/city/run.py` to repeat it.
 
 In this order, because each step needs the ones before it:
 
-1. Errors a program can handle, memory that is freed while it runs, maps and files.
+1. Errors a program can handle, maps and files.
 2. A limit on memory and time for each task, so one failure doesn't stop the others.
 3. A database engine, written from scratch for Tuktuk.
 4. An HTTP server, and one command to install a program as a Windows service.

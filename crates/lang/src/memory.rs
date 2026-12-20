@@ -151,12 +151,42 @@ impl Pages {
     }
 }
 
+/// Unused bytes in front of a block from the system. Windows puts big blocks at a multiple of 64,
+/// and with these the items of a list, after its 16 bytes of header, are at one as well. Vector
+/// instructions are a third slower when they cross such a line.
+fn gap(size: usize) -> usize {
+    if size >= 1 << 16 { 48 } else { 0 }
+}
+
+/// SAFETY: as for `Pages`, but with any multiple of 8 for the size.
+impl Pages {
+    unsafe fn take_any(&mut self, size: usize) -> *mut u8 {
+        unsafe {
+            if size <= SMALL {
+                return self.take(size);
+            }
+            let start = alloc(Layout::from_size_align_unchecked(size + gap(size), 8));
+            if start.is_null() { start } else { start.add(gap(size)) }
+        }
+    }
+
+    unsafe fn give_back_any(&mut self, block: *mut u8, size: usize) {
+        unsafe {
+            if size <= SMALL {
+                self.give_back(block, size);
+            } else {
+                dealloc(block.sub(gap(size)), Layout::from_size_align_unchecked(size + gap(size), 8));
+            }
+        }
+    }
+}
+
 /// Moves a block of `had` bytes to one of `want` bytes, keeping what fits. With `had` at 0
 /// there is no old block. Null means there isn't enough memory, and the old block stays.
 ///
 /// # Safety
 /// `old` came from this function on this thread with `want` equal to `had`, and isn't used
-/// again. `want` is above 0 and at most `isize::MAX - 7`.
+/// again. `want` is above 0 and at most `isize::MAX - 100`.
 pub unsafe fn resize(old: *mut u8, had: usize, want: usize) -> *mut u8 {
     let (had, want) = (had.next_multiple_of(8), want.next_multiple_of(8));
     if cfg!(debug_assertions) && had == 0 {
@@ -165,16 +195,17 @@ pub unsafe fn resize(old: *mut u8, had: usize, want: usize) -> *mut u8 {
     // SAFETY: both sizes are multiples of 8, so every layout is valid. Nothing called in here
     // reaches PAGES again.
     unsafe {
-        let layout = |size| Layout::from_size_align_unchecked(size, 8);
-        if had > SMALL && want > SMALL {
-            return realloc(old, layout(had), want);
+        let gap = gap(want);
+        if had > SMALL && want > SMALL && self::gap(had) == gap {
+            let start = realloc(old.sub(gap), Layout::from_size_align_unchecked(had + gap, 8), want + gap);
+            return if start.is_null() { start } else { start.add(gap) };
         }
         PAGES.with(|pages| {
             let pages = &mut *pages.get();
-            let new = if want > SMALL { alloc(layout(want)) } else { pages.take(want) };
+            let new = pages.take_any(want);
             if had > 0 && !new.is_null() {
                 new.copy_from_nonoverlapping(old, had.min(want));
-                if had > SMALL { dealloc(old, layout(had)) } else { pages.give_back(old, had) }
+                pages.give_back_any(old, had);
             }
             new
         })
@@ -195,11 +226,7 @@ pub unsafe fn release(old: *mut u8, had: usize) {
             // Whoever still reads this block gets nonsense.
             old.write_bytes(0xDD, had);
         }
-        if had > SMALL {
-            dealloc(old, Layout::from_size_align_unchecked(had, 8));
-        } else {
-            PAGES.with(|pages| (*pages.get()).give_back(old, had));
-        }
+        PAGES.with(|pages| (*pages.get()).give_back_any(old, had));
     }
 }
 
@@ -225,7 +252,8 @@ mod tests {
         };
         let holds = |at: *mut u8, size: usize, mark: u8| unsafe { std::slice::from_raw_parts(at, size).iter().all(|&b| b == mark) };
         for round in 0..60_000 {
-            let limit = [24, SMALL + 20, 3000][random(3)];
+            // Most are small. A few are around the size where the gap starts.
+            let limit = if round % 64 == 0 { 140_000 } else { [24, SMALL + 20, 3000][random(3)] };
             let want = 1 + random(limit);
             // Grow to thousands of blocks, so that pages fill up, and then replace them.
             let old = if live.len() < 4000 { None } else { Some(live.swap_remove(random(4000))) };

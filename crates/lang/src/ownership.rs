@@ -25,12 +25,7 @@ pub fn owns(ty: &Type, structs: &[TStruct]) -> bool {
 pub fn settle(function: &mut TFunction, structs: &[TStruct]) {
     let mut pass = Pass { structs, locals: &function.locals, ..Pass::new() };
     for (local, can_change) in function.var_params.iter().enumerate() {
-        // A list behind `var` is the caller's, and so is every plain parameter.
-        if !can_change || matches!(function.locals[local], Type::List(_)) {
-            pass.lent.insert(local);
-        } else {
-            pass.returned.insert(local);
-        }
+        if *can_change { pass.returned.insert(local) } else { pass.lent.insert(local) };
     }
     pass.live = pass.returned.clone();
     find_sources(&function.body, &mut pass);
@@ -44,6 +39,52 @@ pub fn settle(function: &mut TFunction, structs: &[TStruct]) {
     pass.deciding = false;
     pass.block(&mut function.body);
     function.moved = pass.moved;
+}
+
+/// A list with `var` can be passed as it is, without a way back to the caller, when the function
+/// and whatever it passes the list on to never grow or replace it.
+pub fn find_in_place(functions: &mut [TFunction]) {
+    for function in functions.iter_mut() {
+        let lists = function.var_params.iter().zip(&function.locals);
+        function.in_place = lists.map(|(can_change, ty)| *can_change && matches!(ty, Type::List(_))).collect();
+    }
+    // Start with all of them and take out what is wrong, until nothing is.
+    loop {
+        let known: Vec<Vec<bool>> = functions.iter().map(|function| function.in_place.clone()).collect();
+        for function in functions.iter_mut() {
+            let mut moving = Locals::new();
+            find_moving(&function.body, &known, &mut moving);
+            function.in_place.iter_mut().enumerate().for_each(|(local, stays)| *stays &= !moving.contains(&local));
+        }
+        if functions.iter().map(|function| &function.in_place).eq(&known) {
+            return;
+        }
+    }
+}
+
+/// The variables whose list may get another place in memory in these statements. A parameter that
+/// hands its list over always gets another one with `Set`, so that is enough.
+fn find_moving(body: &[TStmt], in_place: &[Vec<bool>], moving: &mut Locals) {
+    for stmt in body {
+        if let TStmt::Set(local, _) = stmt {
+            moving.insert(*local);
+        }
+        let (parts, bodies) = stmt.parts();
+        for part in parts {
+            part.visit(&mut |expr| {
+                let changed = match &expr.kind {
+                    TKind::Builtin(Builtin::Push, args) => vec![&args[0]],
+                    TKind::Call(function, args) => {
+                        let grows = args.iter().zip(&in_place[*function]).filter(|(_, stays)| !**stays);
+                        grows.filter_map(|(arg, _)| if let TKind::Var(place) = &arg.kind { Some(&**place) } else { None }).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                moving.extend(changed.iter().filter_map(|place| if let TKind::Local(local) = place.kind { Some(local) } else { None }));
+            });
+        }
+        bodies.into_iter().for_each(|body| find_moving(body, in_place, moving));
+    }
 }
 
 /// Finds each variable that could borrow, with the variables it would borrow from.
@@ -87,51 +128,24 @@ type Locals = HashSet<usize>;
 
 /// Every variable that a value reads.
 fn uses(expr: &TExpr, used: &mut Locals) {
-    match &expr.kind {
-        TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) => {}
-        TKind::Local(local) => _ = used.insert(*local),
-        TKind::Negate(a) | TKind::Not(a) | TKind::Field(a, _) | TKind::Var(a) | TKind::Copy(a) | TKind::Move(a) => uses(a, used),
-        TKind::Binary(_, a, b) | TKind::Index(a, b) | TKind::Repeat(a, b) => [a, b].into_iter().for_each(|part| uses(part, used)),
-        TKind::Call(_, values) | TKind::Builtin(_, values) | TKind::List(values) => values.iter().for_each(|value| uses(value, used)),
-        TKind::Construct(values) => values.iter().for_each(|(_, value)| uses(value, used)),
-        TKind::If(a, b, c) => [a, b, c].into_iter().for_each(|part| uses(part, used)),
-    }
+    expr.visit(&mut |part| {
+        if let TKind::Local(local) = part.kind {
+            used.insert(local);
+        }
+    });
 }
 
 /// Every variable that these statements read, and every one they define.
 fn body_uses(body: &[TStmt], used: &mut Locals, defined: &mut Locals) {
     for stmt in body {
         match stmt {
-            TStmt::Let(local, value) => {
-                defined.insert(*local);
-                uses(value, used);
-            }
-            TStmt::Set(_, value) | TStmt::Expr(value) | TStmt::Return(Some(value)) => uses(value, used),
-            TStmt::SetField { local, value, .. } => {
-                used.insert(*local);
-                uses(value, used);
-            }
-            TStmt::SetItem { list, index, value, .. } => [list, index, value].into_iter().for_each(|part| uses(part, used)),
-            TStmt::If(condition, then, otherwise) => {
-                uses(condition, used);
-                body_uses(then, used, defined);
-                body_uses(otherwise, used, defined);
-            }
-            TStmt::While(condition, body) => {
-                uses(condition, used);
-                body_uses(body, used, defined);
-            }
-            TStmt::ForRange { from, to, step, body, .. } => {
-                [from, to].into_iter().chain(step).for_each(|part| uses(part, used));
-                body_uses(body, used, defined);
-            }
-            TStmt::ForEach { local, list, body } => {
-                defined.insert(*local);
-                uses(list, used);
-                body_uses(body, used, defined);
-            }
-            TStmt::Return(None) | TStmt::Break | TStmt::Continue => {}
+            TStmt::Let(local, _) | TStmt::ForEach { local, .. } => _ = defined.insert(*local),
+            TStmt::SetField { local, .. } => _ = used.insert(*local),
+            _ => {}
         }
+        let (parts, bodies) = stmt.parts();
+        parts.into_iter().for_each(|part| uses(part, used));
+        bodies.into_iter().for_each(|body| body_uses(body, used, defined));
     }
 }
 

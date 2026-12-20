@@ -47,7 +47,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 19] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 18] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
@@ -56,15 +56,14 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         ("text_len", runtime::text_len as *const u8, &[i], Some(i)),
         ("new_list", runtime::new_list::<i64> as *const u8, &[i, i, i, i], Some(i)),
         ("new_bytes", runtime::new_list::<u8> as *const u8, &[i, i, i, i], Some(i)),
-        ("push", runtime::push::<i64> as *const u8, &[i, i, i], None),
-        ("push_byte", runtime::push::<u8> as *const u8, &[i, i, i], None),
+        ("push", runtime::push::<i64> as *const u8, &[i, i, i], Some(i)),
+        ("push_byte", runtime::push::<u8> as *const u8, &[i, i, i], Some(i)),
         ("new_rows", runtime::new_rows as *const u8, &[i, i, i, i], Some(i)),
         ("new_copies", runtime::new_copies as *const u8, &[i, i, i, i], Some(i)),
         ("copy_list", runtime::copy_list as *const u8, &[i, i, i], Some(i)),
-        ("replace_list", runtime::replace_list as *const u8, &[i, i, i], None),
         ("free_list", runtime::free_list as *const u8, &[i, i], None),
         ("free_nested", runtime::free_nested as *const u8, &[i, i], None),
-        ("push_row", runtime::push_row as *const u8, &[i, i, i, i], None),
+        ("push_row", runtime::push_row as *const u8, &[i, i, i, i], Some(i)),
         ("update_row", runtime::update_row as *const u8, &[i, i, i, i, i, i, types::F64, i], Some(i)),
         ("clock", runtime::clock as *const u8, &[], Some(types::F64)),
     ];
@@ -105,6 +104,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     };
     let function_ids: Vec<FuncId> = signatures.iter().map(declare).collect();
 
+    let in_place: Vec<&[bool]> = program.functions.iter().map(|function| &function.in_place[..]).collect();
     let mut context = module.make_context();
     let mut builder_context = FunctionBuilderContext::new();
     let definitions = program.functions.iter().zip(function_ids.iter().zip(signatures));
@@ -129,7 +129,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             functions: &function_ids,
             profile_caller: profile.then_some(index),
             loops: Vec::new(),
-            var_params: &function.var_params,
+            in_place: &in_place,
             lenders: Vec::new(),
             borrowed: &function.borrowed,
             moved: &function.moved,
@@ -247,9 +247,11 @@ struct Generator<'a> {
     shapes: &'a [TStruct],
     /// Where a function that returns a struct writes it.
     out: Option<Value>,
-    var_params: &'a [bool],
-    /// The `var` parameters that aren't lists, each with where the caller keeps the value. They
-    /// live in registers here, and go back when the function ends.
+    /// For each function and parameter, whether it is a list that can be passed as it is although
+    /// it has `var`.
+    in_place: &'a [&'a [bool]],
+    /// The other `var` parameters, each with where the caller keeps the value. They live in
+    /// registers here, and go back when the function ends.
     lenders: Vec<(usize, Value)>,
     borrowed: &'a HashSet<usize>,
     moved: &'a HashSet<usize>,
@@ -281,7 +283,7 @@ impl Generator<'_> {
             self.out = params.next();
         }
         for (local, ty) in function.locals[..function.params].iter().enumerate() {
-            let values = if function.var_params[local] && !matches!(ty, Type::List(_)) {
+            let values = if function.var_params[local] && !function.in_place[local] {
                 let lender = params.next().expect("the signature has every parameter");
                 self.lenders.push((local, lender));
                 let tys = self.word_types(ty);
@@ -480,13 +482,6 @@ impl Generator<'_> {
             TStmt::Let(local, value) | TStmt::Set(local, value) if self.fields(&value.ty).is_some() => {
                 let values = self.values(value);
                 self.store_local(*local, &values, &value.ty, matches!(stmt, TStmt::Set(..)));
-            }
-            // The caller's list has to change, not only the name for it here.
-            TStmt::Set(local, value) if matches!(value.ty, Type::List(_)) && self.var_params.get(*local) == Some(&true) => {
-                let new = self.expr(value);
-                let list = self.b.use_var(self.var(*local));
-                let kind = self.int(tag(&value.ty, self.structs));
-                self.call_runtime("replace_list", &[list, new, kind]);
             }
             TStmt::Let(local, value) if self.kept.contains(local) => {
                 let var = self.var(*local);
@@ -938,7 +933,6 @@ impl Generator<'_> {
     }
 
     fn unchecked_address(&mut self, list: Value, index: Value, ty: &Type) -> Value {
-        let items = self.header(list, runtime::ITEMS);
         let size = self.item_size(ty);
         let offset = match size {
             1 => index,
@@ -946,7 +940,8 @@ impl Generator<'_> {
             // The index is inside the list, so this fits.
             _ => self.b.ins().imul_imm_s(index, size),
         };
-        self.b.ins().iadd(items, offset)
+        let item = self.b.ins().iadd(list, offset);
+        self.b.ins().iadd_imm_s(item, i64::from(runtime::ITEMS))
     }
 
     /// Fields in memory take eight bytes each, a bool too, so that the runtime can show them.
@@ -1077,10 +1072,10 @@ impl Generator<'_> {
         let mut values: Vec<Value> = slot.map(|slot| self.b.ins().stack_addr(types::I64, slot, 0)).into_iter().collect();
         let mut lent = Vec::new();
         let mut temporary = Vec::new();
-        for arg in args {
+        for (i, arg) in args.iter().enumerate() {
             match &arg.kind {
-                TKind::Var(place) if !matches!(place.ty, Type::List(_)) => values.push(self.lend(place, &mut lent)),
-                TKind::Var(list) => values.push(self.expr(list)),
+                TKind::Var(list) if self.in_place[index][i] => values.push(self.expr(list)),
+                TKind::Var(place) => values.push(self.lend(place, &mut lent)),
                 _ => {
                     let words = self.values(arg);
                     values.extend(&words);
@@ -1115,17 +1110,7 @@ impl Generator<'_> {
     /// The address of a value that a function may change. An item of a list is changed right
     /// where it is. Anything else goes through the stack, and is in `lent` to be taken back.
     fn lend<'e>(&mut self, place: &'e TExpr, lent: &mut Vec<(&'e TExpr, Value, Option<Value>)>) -> Value {
-        let item = match &place.kind {
-            TKind::Index(list, index) => Some((list, index, place, 0)),
-            TKind::Field(base, field) if let TKind::Index(list, index) = &base.kind => Some((list, index, &**base, 8 * *field as i64)),
-            _ => None,
-        };
-        let address = item.map(|(list, index, item, offset)| {
-            let list = self.expr(list);
-            let index = self.expr(index);
-            let address = self.item_address(list, index, &item.ty, item.line);
-            self.b.ins().iadd_imm_s(address, offset)
-        });
+        let address = self.address_in_list(place);
         // A bool that is an item by itself takes one byte, not a whole word.
         if let Some(address) = address && !(place.ty == Type::Bool && matches!(place.kind, TKind::Index(..))) {
             return address;
@@ -1138,6 +1123,19 @@ impl Generator<'_> {
         let slot = self.spill(&values, &tys);
         lent.push((place, slot, address));
         slot
+    }
+
+    /// Where an item, or a field of one, is in memory. `None` for a variable.
+    fn address_in_list(&mut self, place: &TExpr) -> Option<Value> {
+        let (list, index, item, offset) = match &place.kind {
+            TKind::Index(list, index) => (list, index, place, 0),
+            TKind::Field(base, field) if let TKind::Index(list, index) = &base.kind => (list, index, &**base, 8 * *field as i64),
+            _ => return None,
+        };
+        let list = self.expr(list);
+        let index = self.expr(index);
+        let address = self.item_address(list, index, &item.ty, item.line);
+        Some(self.b.ins().iadd_imm_s(address, offset))
     }
 
     fn take_back(&mut self, place: &TExpr, slot: Value, item: Option<Value>) {
@@ -1281,9 +1279,8 @@ impl Generator<'_> {
                 let width = self.int(fields.len() as i64);
                 let list = self.call_runtime("new_rows", &[len, zero, width, line])?;
                 if !rows.is_empty() {
-                    let items = self.header(list, runtime::ITEMS);
                     for (i, row) in rows.iter().enumerate() {
-                        self.store_fields(items, (8 * fields.len() * i) as i32, row, &fields);
+                        self.store_fields(list, runtime::ITEMS + (8 * fields.len() * i) as i32, row, &fields);
                     }
                 }
                 list
@@ -1345,12 +1342,9 @@ impl Generator<'_> {
                 // The items run first: they may be calls that take a while or stop the program.
                 let values: Vec<Value> = values.iter().map(|value| self.expr(value)).collect();
                 let list = self.call_runtime(make, &[old, len, zero, line]).expect("returns a list");
-                if !values.is_empty() {
-                    let items = self.header(list, runtime::ITEMS);
-                    for (i, value) in values.into_iter().enumerate() {
-                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
-                        self.b.ins().store(flags, value, items, i as i32 * if bytes { 1 } else { 8 });
-                    }
+                for (i, value) in values.into_iter().enumerate() {
+                    let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                    self.b.ins().store(flags, value, list, runtime::ITEMS + i as i32 * if bytes { 1 } else { 8 });
                 }
                 list
             }
@@ -1381,7 +1375,11 @@ impl Generator<'_> {
                 Some(len)
             }
             Builtin::Push => {
-                let list = self.expr(&args[0]);
+                let home = self.address_in_list(&args[0]);
+                let list = match home {
+                    Some(address) => self.load_item(address, &args[0].ty),
+                    None => self.expr(&args[0]),
+                };
                 let ty = &args[1].ty;
                 let values = self.values(&args[1]);
                 let fields = self.fields(ty);
@@ -1406,16 +1404,26 @@ impl Generator<'_> {
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(full);
                 let line = self.int(line.into());
-                match &fields {
+                let moved = match &fields {
                     Some(fields) => {
                         let row = self.spill(&values, fields);
                         let width = self.int(fields.len() as i64);
-                        self.call_runtime("push_row", &[list, row, width, line]);
+                        self.call_runtime("push_row", &[list, row, width, line])
                     }
                     None => {
                         let bits = self.pack(values[0], ty);
-                        self.call_runtime(if *ty == Type::Bool { "push_byte" } else { "push" }, &[list, bits, line]);
+                        self.call_runtime(if *ty == Type::Bool { "push_byte" } else { "push" }, &[list, bits, line])
                     }
+                };
+                let moved = moved.expect("returns the list");
+                match (&args[0].kind, home) {
+                    (_, Some(address)) => {
+                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                        self.b.ins().store(flags, moved, address, 0);
+                    }
+                    (TKind::Local(local), _) => self.b.def_var(self.var(*local), moved),
+                    (TKind::Field(base, field), _) if let TKind::Local(local) = base.kind => self.b.def_var(self.vars[local][*field], moved),
+                    _ => unreachable!("the checker requires a place"),
                 }
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);

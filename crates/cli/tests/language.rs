@@ -278,6 +278,8 @@ fn a_list_is_a_value_of_its_own() {
     prints("var a = [1, 2]\nvar b = a\npush(b, 3)\nvar c = [a, b, a]\nc[0][0] = 9\na[1] = 7\nvar d = c\npush(d[2], 5)\nc[1] = a\na = b\na[0] = 100\nprint(\"{a} {b} {c} {d}\")", "[100, 2, 3] [1, 2, 3] [[9, 2], [1, 7], [1, 2]] [[9, 2], [1, 2, 3], [1, 2, 5]]");
     prints("struct B { items: [int], more: [[bool]], n: int }\nvar a = B(items: [1], more: [[true]], n: 1)\nvar b = a\npush(b.items, 2)\nb.more[0][0] = false\nvar all = [a, b]\npush(all[0].items, 3)\nlet old = all[1]\nall[1].items = a.items\npush(all[1].more, [])\na.items[0] = 50\nprint(a); print(b); print(all); print(old)",
         "B(items: [50], more: [[true]], n: 1)\nB(items: [1, 2], more: [[false]], n: 1)\n[B(items: [1, 3], more: [[true]], n: 1), B(items: [1], more: [[false], []], n: 1)]\nB(items: [1, 2], more: [[false]], n: 1)");
+    // A list that is empty again still has room, which its copy can't use.
+    prints("var a = [1, 2]\npop(a); pop(a)\nvar b = a\nvar g = [a, b]\npush(a, 3); push(b, 4); push(g[0], 5); push(g[1], 6)\nprint(\"{a} {b} {g}\")", "[3] [4] [[5], [6]]");
     // Each item of `[value; count]` is its own, at every depth.
     prints("struct R { to: [int] }\nvar g = [[[0; 2]; 2]; 2]\ng[0][1][0] = 5\nvar r = [R(to: [1]); 3]\npush(r[1].to, 2)\nlet none = [[1]; 0]\nprint(\"{g} {r} {none}\")", "[[[0, 0], [5, 0]], [[0, 0], [0, 0]]] [R(to: [1]), R(to: [1, 2]), R(to: [1])] []");
     // A function can't reach back into its caller, and a caller not into a function's result.
@@ -337,6 +339,8 @@ fn a_var_parameter_is_the_callers_value() {
         "2 3.0 false longer than seven! [2, 5] P(x: 2, on: true, items: [2])\n[1, 3] [3.0] [true, false, true] [\"a!\"] [[3, 5], [2]] [P(x: 2, on: true, items: [2]), P(x: 3, on: true, items: [2, 3])]\nP(x: 3, on: true, items: [2]) P(x: 2, on: false, items: [2]) P(x: 2, on: true, items: [3, 5])");
     // Through several functions, and from every way out of one.
     prints("fn down(var n: int, var log: [int]) -> int {\n  if n == 0 { return 7 }\n  n -= 1\n  push(log, n)\n  let r = down(var n, var log)\n  n += 10\n  return r\n}\nfn early(var n: int) { n = 1; if n == 1 { return }; n = 2 }\nfn late(var n: int) { n = 3 }\nvar n = 3\nvar log: [int] = []\nlet r = down(var n, var log)\nprint(\"{r} {n} {log}\")\nearly(var n); print(n)\nlate(var n); print(n)", "7 30 [2, 1, 0]\n1\n3");
+    // However a list grows or is replaced, also far down, the caller's name follows it.
+    prints("fn a(var l: [int], n: int) { b(var l, n) }\nfn b(var l: [int], n: int) { c(var l, n) }\nfn c(var l: [int], n: int) { for i in 0..n { push(l, i) } }\nfn reset(var l: [int]) { l = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }\nfn first(var g: [[int]]) { reset(var g[0]) }\nstruct B { l: [int], n: int }\nfn inside(var b: B) { a(var b.l, 40); b.n = len(b.l) }\nvar x = [1]\na(var x, 50)\nprint(\"{len(x)} {x[50]}\")\nreset(var x)\nprint(x)\nvar g = [[1], [2]]\nfirst(var g)\na(var g[1], 60)\nprint(\"{len(g[0])} {g[0][9]} {len(g[1])} {g[1][60]}\")\nvar b = B(l: [], n: 0)\ninside(var b)\ninside(var b)\nprint(\"{b.n} {b.l[79]}\")", "51 49\n[7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n10 16 61 59\n80 39");
     // A parameter without `var` stays what it was, and a copy of it can change.
     prints("fn f(l: [int]) -> int { var m = l; push(m, 1); return len(m) + len(l) }\nlet a = [1]\nprint(f(a) + len(a))", "4");
     fails("fn f(var xs: [int]) { let n = xs[3] }\nvar a = [1]\nf(var a)", &["index 3", "app.tuk:1"]);

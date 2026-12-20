@@ -26,6 +26,9 @@ pub struct TFunction {
     pub body: Vec<TStmt>,
     /// For each parameter, whether it has `var`.
     pub var_params: Vec<bool>,
+    /// For each parameter, whether it is a list with `var` that never moves in memory here: only
+    /// its items change.
+    pub in_place: Vec<bool>,
     /// Locals that only look at a list some other variable owns (see `ownership`).
     pub borrowed: HashSet<usize>,
     /// Locals that hand their list over somewhere, so it may be gone when they end.
@@ -220,6 +223,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         returns: Type::Nothing,
         body,
         var_params: Vec::new(),
+        in_place: Vec::new(),
         borrowed: HashSet::new(),
         moved: HashSet::new(),
         line: 1,
@@ -227,6 +231,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
     let fields = |def: &StructDef| def.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
     let structs: Vec<TStruct> = program.structs.iter().map(|def| TStruct { name: def.name.clone(), fields: fields(def) }).collect();
     functions.iter_mut().for_each(|function| crate::ownership::settle(function, &structs));
+    crate::ownership::find_in_place(&mut functions);
     Ok(TProgram { structs, main: functions.len() - 1, functions })
 }
 
@@ -278,6 +283,7 @@ impl<'a> Checker<'a> {
             locals: self.locals,
             params: function.params.len(),
             var_params: function.params.iter().map(|param| param.can_change).collect(),
+            in_place: Vec::new(),
             returns: function.returns.clone(),
             borrowed: HashSet::new(),
             moved: HashSet::new(),
@@ -979,7 +985,39 @@ impl<'a> Checker<'a> {
     }
 }
 
+impl TStmt {
+    /// The values in this statement itself, and the blocks in it.
+    pub fn parts(&self) -> (Vec<&TExpr>, Vec<&[TStmt]>) {
+        match self {
+            TStmt::Let(_, value) | TStmt::Set(_, value) | TStmt::SetField { value, .. } | TStmt::Expr(value) => (vec![value], vec![]),
+            TStmt::SetItem { list, index, value, .. } => (vec![list, index, value], vec![]),
+            TStmt::If(condition, then, otherwise) => (vec![condition], vec![then, otherwise]),
+            TStmt::While(condition, body) => (vec![condition], vec![body]),
+            TStmt::ForRange { from, to, step, body, .. } => ([from, to].into_iter().chain(step).collect(), vec![body]),
+            TStmt::ForEach { list, body, .. } => (vec![list], vec![body]),
+            TStmt::Return(value) => (value.iter().collect(), vec![]),
+            TStmt::Break | TStmt::Continue => (vec![], vec![]),
+        }
+    }
+}
+
 impl TExpr {
+    /// Calls `see` with this value and every value inside it.
+    pub fn visit<'e>(&'e self, see: &mut impl FnMut(&'e TExpr)) {
+        see(self);
+        match &self.kind {
+            TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) | TKind::Local(_) => {}
+            TKind::Negate(a) | TKind::Not(a) | TKind::Field(a, _) | TKind::Var(a) | TKind::Copy(a) | TKind::Move(a) => a.visit(see),
+            TKind::Binary(_, a, b) | TKind::Index(a, b) | TKind::Repeat(a, b) => {
+                a.visit(see);
+                b.visit(see);
+            }
+            TKind::Call(_, values) | TKind::Builtin(_, values) | TKind::List(values) => values.iter().for_each(|value| value.visit(see)),
+            TKind::Construct(values) => values.iter().for_each(|(_, value)| value.visit(see)),
+            TKind::If(a, b, c) => [a, b, c].into_iter().for_each(|part| part.visit(see)),
+        }
+    }
+
     /// The variables this value is read from without making a new one. None for a new value.
     pub fn roots(&self, found: &mut Vec<usize>) {
         match &self.kind {

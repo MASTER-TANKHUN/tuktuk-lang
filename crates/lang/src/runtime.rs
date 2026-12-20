@@ -179,15 +179,15 @@ fn show(out: &mut String, value: i64, tag: i64, inside_list: bool) {
 
 fn show_rows(out: &mut String, value: i64, tag: i64) -> std::fmt::Result {
     let width = SHAPES.with_borrow(|shapes| shapes[(tag - STRUCT) as usize].1.len());
-    // SAFETY: the tag says this is a list of these structs, each `width` words.
-    let list = unsafe { &*(value as *const List<i64>) };
+    let list = List::from(value);
     out.push('[');
-    for i in 0..list.len {
+    // SAFETY: the tag says this is a list of these structs, each `width` words.
+    for i in 0..unsafe { list.len() } {
         if i > 0 {
             out.push_str(", ");
         }
         // SAFETY: item i is inside the list.
-        show(out, unsafe { list.items.add(i * width) } as i64, tag, true);
+        show(out, unsafe { list.items::<i64>().add(i * width) } as i64, tag, true);
     }
     out.push(']');
     Ok(())
@@ -196,10 +196,7 @@ fn show_rows(out: &mut String, value: i64, tag: i64) -> std::fmt::Result {
 fn show_list<T: Item>(out: &mut String, value: i64, tag: i64) -> std::fmt::Result {
     // SAFETY: the type tag selects the same element type as the constructor.
     // No mutation can run while show() traverses this allocation.
-    let items = unsafe {
-        let list = &*(value as *const List<T>);
-        std::slice::from_raw_parts(list.items, list.len)
-    };
+    let items: &[T] = unsafe { List::from(value).slice() };
     out.push('[');
     for (i, &item) in items.iter().enumerate() {
         if i > 0 {
@@ -296,56 +293,97 @@ pub extern "C" fn text_len(a: i64) -> i64 {
 
 // ---- lists
 
-/// Compiled code uses these fields directly, at `ITEMS`, `LEN` and `CAPACITY`.
+/// A list is one block of memory: this header, then its items. It moves when it grows, and the
+/// place that owns the list then gets the new address. Compiled code uses `LEN`, `CAPACITY` and
+/// `ITEMS` directly.
 #[repr(C)]
-struct List<T> {
-    items: *mut T,
+struct Header {
     len: usize,
+    /// Items there is room for.
     capacity: usize,
 }
 
-pub const ITEMS: i32 = std::mem::offset_of!(List<i64>, items) as i32;
-pub const LEN: i32 = std::mem::offset_of!(List<i64>, len) as i32;
-pub const CAPACITY: i32 = std::mem::offset_of!(List<i64>, capacity) as i32;
+pub const LEN: i32 = std::mem::offset_of!(Header, len) as i32;
+pub const CAPACITY: i32 = std::mem::offset_of!(Header, capacity) as i32;
+pub const ITEMS: i32 = size_of::<Header>() as i32;
 
-// The same places for both element widths.
-const _: () = assert!(ITEMS == std::mem::offset_of!(List<u8>, items) as i32);
-const _: () = assert!(LEN == std::mem::offset_of!(List<u8>, len) as i32);
-const _: () = assert!(CAPACITY == std::mem::offset_of!(List<u8>, capacity) as i32);
+/// Every list without memory of its own. Nobody writes to one that has no room.
+static EMPTY: Header = Header { len: 0, capacity: 0 };
 
-impl<T> List<T> {
-    /// The address fits every type of item, because a copy only knows their size.
-    const EMPTY: Self = List { items: std::ptr::dangling_mut::<i64>().cast(), len: 0, capacity: 0 };
+#[derive(Clone, Copy)]
+struct List(*mut Header);
 
-    /// A header that stays in place while the items move, because lists are shared.
-    fn new(line: i64) -> *mut Self {
-        // SAFETY: there is no old block, and a header has three fields.
-        let list = unsafe { memory::resize(std::ptr::null_mut(), 0, size_of::<Self>()) }.cast::<Self>();
-        if list.is_null() {
-            fail(Failure::ListSize as i64, line, 0, 0);
-        }
-        // SAFETY: the block was just made for one header.
-        unsafe { list.write(Self::EMPTY) };
-        list
+/// SAFETY, for every method: this came from compiled code or a function here, so it is a list with
+/// one owner. `size` is the bytes for each item, the same as when it was made.
+impl List {
+    const fn empty() -> Self {
+        List((&raw const EMPTY).cast_mut())
     }
 
-    /// Makes room for `capacity` items of `width` values each. `wanted` goes into the error.
-    fn reserve(&mut self, capacity: usize, width: usize, wanted: i64, line: i64) {
-        let size = width * size_of::<T>();
-        let bytes = capacity.checked_mul(size).filter(|&bytes| bytes < isize::MAX as usize - 7);
-        // SAFETY: the old block was made here with the same item size.
-        let items = bytes.map(|bytes| unsafe { memory::resize(self.items.cast(), self.capacity * size, bytes) });
-        match items {
-            Some(items) if !items.is_null() => self.items = items.cast(),
-            _ => fail(Failure::ListSize as i64, line, wanted, 0),
-        }
-        self.capacity = capacity;
+    fn from(bits: i64) -> Self {
+        List(bits as *mut Header)
     }
 
-    /// Twice the room. A first block for bools fills all 8 bytes it gets anyway.
-    fn grow(&mut self, width: usize, line: i64) {
-        let capacity = (self.capacity * 2).max(4).max(8 / size_of::<T>());
-        self.reserve(capacity, width, (self.len as i64).saturating_add(1), line);
+    fn bits(self) -> i64 {
+        self.0 as i64
+    }
+
+    unsafe fn len(self) -> usize {
+        unsafe { (*self.0).len }
+    }
+
+    unsafe fn capacity(self) -> usize {
+        unsafe { (*self.0).capacity }
+    }
+
+    unsafe fn items<T>(self) -> *mut T {
+        unsafe { self.0.add(1).cast() }
+    }
+
+    unsafe fn slice<'a, T>(self) -> &'a [T] {
+        unsafe { std::slice::from_raw_parts(self.items(), self.len()) }
+    }
+
+    /// The bytes of a block with room for this many items, when that is possible at all.
+    fn block(capacity: usize, size: usize) -> Option<usize> {
+        capacity.checked_mul(size)?.checked_add(size_of::<Header>()).filter(|&bytes| bytes < isize::MAX as usize - 100)
+    }
+
+    /// Makes room for `capacity` items, which is more than there was. `wanted` goes into the error.
+    unsafe fn resize(self, capacity: usize, size: usize, wanted: i64, line: i64) -> Self {
+        unsafe {
+            let before = self.capacity();
+            let had = if before > 0 { size_of::<Header>() + before * size } else { 0 };
+            let block = Self::block(capacity, size).map_or(std::ptr::null_mut(), |want| memory::resize(self.0.cast(), had, want));
+            if block.is_null() {
+                fail(Failure::ListSize as i64, line, wanted, 0);
+            }
+            let list = List(block.cast());
+            if before == 0 {
+                (*list.0).len = 0;
+            }
+            (*list.0).capacity = capacity;
+            list
+        }
+    }
+
+    /// Twice the room, when every place is taken. A first block for bools fills all 8 bytes it
+    /// gets anyway.
+    unsafe fn grow(self, size: usize, line: i64) -> Self {
+        unsafe {
+            let capacity = (self.capacity() * 2).max(4).max(8 / size);
+            self.resize(capacity, size, (self.len() as i64).saturating_add(1), line)
+        }
+    }
+
+    /// Only the list itself, not the ones inside.
+    unsafe fn free(self, size: usize) {
+        unsafe {
+            let capacity = self.capacity();
+            if capacity > 0 {
+                memory::release(self.0.cast(), size_of::<Header>() + capacity * size);
+            }
+        }
     }
 }
 
@@ -375,21 +413,20 @@ fn count(len: i64, line: i64) -> usize {
 /// `old` is a list that nothing needs any more, to be used again, or 0 for a new one.
 pub extern "C" fn new_list<T: Item>(old: i64, len: i64, fill: i64, line: i64) -> i64 {
     let count = count(len, line);
-    let list = if old == 0 { List::<T>::new(line) } else { old as *mut List<T> };
+    let mut list = if old == 0 { List::empty() } else { List::from(old) };
     // SAFETY: the list is only used here, and has room for `count` items before they are written.
     unsafe {
-        if count > (*list).capacity {
+        if count > list.capacity() {
             // Its items are of no use, so they shouldn't be copied to the new place.
-            if (*list).capacity > 0 {
-                memory::release((*list).items.cast(), (*list).capacity * size_of::<T>());
-                *list = List::EMPTY;
-            }
-            (*list).reserve(count, 1, len, line);
+            list.free(size_of::<T>());
+            list = List::empty().resize(count, size_of::<T>(), len, line);
         }
-        std::slice::from_raw_parts_mut((*list).items.cast::<MaybeUninit<T>>(), count).fill(MaybeUninit::new(T::unpack(fill)));
-        (*list).len = count;
+        if list.capacity() > 0 {
+            std::slice::from_raw_parts_mut(list.items::<MaybeUninit<T>>(), count).fill(MaybeUninit::new(T::unpack(fill)));
+            (*list.0).len = count;
+        }
     }
-    list as i64
+    list.bits()
 }
 
 /// How a list keeps items with this tag: the bytes for each, and the lists inside one, each with
@@ -416,16 +453,18 @@ pub extern "C" fn copy_list(mut list: i64, tag: i64, line: i64) -> i64 {
         // SAFETY: the tag says what the list at `place` holds. The copy has room for as many items
         // of `size` bytes, and only its own items are changed afterwards.
         unsafe {
-            let old = &*(*place as *const List<u8>);
-            let new = List::<u8>::new(line);
-            if old.len > 0 {
-                (*new).reserve(old.len, size, old.len as i64, line);
-                std::ptr::copy_nonoverlapping(old.items, (*new).items, old.len * size);
-                (*new).len = old.len;
+            let old = List::from(*place);
+            let len = old.len();
+            if len == 0 {
+                *place = List::empty().bits();
+                continue;
             }
-            *place = new as i64;
+            let new = List::empty().resize(len, size, len as i64, line);
+            std::ptr::copy_nonoverlapping(old.items::<u8>(), new.items::<u8>(), len * size);
+            (*new.0).len = len;
+            *place = new.bits();
             for &(offset, tag) in &inside {
-                todo.extend((0..(*new).len).map(|i| ((*new).items.add(i * size + offset).cast(), tag)));
+                todo.extend((0..len).map(|i| (new.items::<u8>().add(i * size + offset).cast(), tag)));
             }
         }
     }
@@ -437,36 +476,30 @@ pub extern "C" fn copy_list(mut list: i64, tag: i64, line: i64) -> i64 {
 pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
     let count = count(len, line);
     let (size, inside) = item_shape(tag);
-    let list = List::<u8>::new(line);
-    if count > 0 {
-        // SAFETY: the header was just made, and then it has room for `count` items of `size` bytes.
-        // `fill` points at one, and the tag says where its lists are.
-        unsafe {
-            (*list).reserve(count, size, len, line);
-            for i in 0..count {
-                let item = (*list).items.add(i * size);
-                std::ptr::copy_nonoverlapping(fill as *const u8, item, size);
-                for &(offset, tag) in &inside {
-                    let place = item.add(offset).cast::<i64>();
-                    *place = copy_list(*place, tag, line);
-                }
-            }
-            (*list).len = count;
-        }
+    if count == 0 {
+        return List::empty().bits();
     }
-    list as i64
+    // SAFETY: the list has room for `count` items of `size` bytes. `fill` points at one, and the
+    // tag says where its lists are.
+    unsafe {
+        let list = List::empty().resize(count, size, len, line);
+        for i in 0..count {
+            let item = list.items::<u8>().add(i * size);
+            std::ptr::copy_nonoverlapping(fill as *const u8, item, size);
+            for &(offset, tag) in &inside {
+                let place = item.add(offset).cast::<i64>();
+                *place = copy_list(*place, tag, line);
+            }
+        }
+        (*list.0).len = count;
+        list.bits()
+    }
 }
 
 /// Frees a list whose items, of `size` bytes each, hold no lists.
 pub extern "C" fn free_list(list: i64, size: i64) {
-    // SAFETY: the list has one owner, which gives it up here. The size is the one it was made with.
-    unsafe {
-        let List { items, capacity, .. } = std::ptr::read(list as *const List<u8>);
-        if capacity > 0 {
-            memory::release(items, capacity * size as usize);
-        }
-        memory::release(list as *mut u8, size_of::<List<u8>>());
-    }
+    // SAFETY: the list has one owner, which gives it up here.
+    unsafe { List::from(list).free(size as usize) }
 }
 
 /// Frees a list and every list inside it, one after another rather than each inside the last,
@@ -478,32 +511,24 @@ pub extern "C" fn free_nested(list: i64, tag: i64) {
         // SAFETY: the tag says what the list holds. Each list inside is read once, just before the
         // memory it is in goes away.
         unsafe {
-            let List { items, len, .. } = std::ptr::read(list as *const List<u8>);
+            let list = List::from(list);
             for &(offset, tag) in &inside {
-                todo.extend((0..len).map(|i| (*items.add(i * size + offset).cast::<i64>(), tag)));
+                todo.extend((0..list.len()).map(|i| (*list.items::<u8>().add(i * size + offset).cast::<i64>(), tag)));
             }
+            list.free(size);
         }
-        free_list(list, size as i64);
     }
 }
 
-/// Gives the list at `target` the items of `source`, which nothing else uses, and frees what it
-/// had before.
-pub extern "C" fn replace_list(target: i64, source: i64, tag: i64) {
-    // SAFETY: both are lists with the same type of items, and they are never the same one.
-    unsafe { std::ptr::swap_nonoverlapping(target as *mut List<u8>, source as *mut List<u8>, 1) };
-    free_nested(source, tag);
-}
-
-/// Only for a full list, like `push_row`: compiled code writes the item itself while there is room.
-pub extern "C" fn push<T: Item>(target: i64, value: i64, line: i64) {
-    // SAFETY: the checker selects the same T as the constructor, and no other reference to this
-    // list exists during the call.
+/// Only for a full list, like `push_row`: compiled code writes the item itself while there is
+/// room. Both give the new address of the list.
+pub extern "C" fn push<T: Item>(target: i64, value: i64, line: i64) -> i64 {
+    // SAFETY: the checker selects the same T as the constructor, and the list just got room.
     unsafe {
-        let list = &mut *(target as *mut List<T>);
-        list.grow(1, line);
-        list.items.add(list.len).write(T::unpack(value));
-        list.len += 1;
+        let list = List::from(target).grow(size_of::<T>(), line);
+        list.items::<T>().add(list.len()).write(T::unpack(value));
+        (*list.0).len += 1;
+        list.bits()
     }
 }
 
@@ -511,34 +536,34 @@ pub extern "C" fn push<T: Item>(target: i64, value: i64, line: i64) {
 /// `fill` is the address of one struct to copy into every item, or 0 to leave them for the caller.
 pub extern "C" fn new_rows(len: i64, fill: i64, width: i64, line: i64) -> i64 {
     let (count, width) = (count(len, line), width as usize);
-    let list = List::<i64>::new(line);
-    if count > 0 {
-        // SAFETY: the header was just made, and then it has room for `count` items of `width`
-        // words. `fill` points at one.
-        unsafe {
-            (*list).reserve(count, width, len, line);
-            for i in 0..count {
-                if fill == 0 {
-                    std::ptr::write_bytes((*list).items.add(i * width), 0, width);
-                } else {
-                    std::ptr::copy_nonoverlapping(fill as *const i64, (*list).items.add(i * width), width);
-                }
-            }
-            (*list).len = count;
-        }
+    if count == 0 {
+        return List::empty().bits();
     }
-    list as i64
+    // SAFETY: the list has room for `count` items of `width` words. `fill` points at one.
+    unsafe {
+        let list = List::empty().resize(count, 8 * width, len, line);
+        for i in 0..count {
+            let item = list.items::<i64>().add(i * width);
+            if fill == 0 {
+                std::ptr::write_bytes(item, 0, width);
+            } else {
+                std::ptr::copy_nonoverlapping(fill as *const i64, item, width);
+            }
+        }
+        (*list.0).len = count;
+        list.bits()
+    }
 }
 
-pub extern "C" fn push_row(target: i64, value: i64, width: i64, line: i64) {
+pub extern "C" fn push_row(target: i64, value: i64, width: i64, line: i64) -> i64 {
     let width = width as usize;
     // SAFETY: the checker made sure this is a list of structs `width` words wide, and `value`
-    // points at one of them.
+    // points at one of them. The list just got room.
     unsafe {
-        let list = &mut *(target as *mut List<i64>);
-        list.grow(width, line);
-        std::ptr::copy_nonoverlapping(value as *const i64, list.items.add(list.len * width), width);
-        list.len += 1;
+        let list = List::from(target).grow(8 * width, line);
+        std::ptr::copy_nonoverlapping(value as *const i64, list.items::<i64>().add(list.len() * width), width);
+        (*list.0).len += 1;
+        list.bits()
     }
 }
 
@@ -550,18 +575,16 @@ pub extern "C" fn update_row(dst: i64, src: i64, a: i64, b: i64, from: i64, to: 
     }
     let range = |base: i64| Some(usize::try_from(base.checked_add(from)?).ok()?..usize::try_from(base.checked_add(to)?).ok()?);
     let (Some(x), Some(y)) = (range(a), range(b)) else { return 0 };
-    // SAFETY: codegen passes only two [float] headers. Both are read-only here.
-    let (d, s) = unsafe { (&*(dst as *const List<i64>), &*(src as *const List<i64>)) };
-    if x.end > d.len || y.end > s.len || (dst == src && x.start < y.end && y.start < x.end) {
+    let (d, s) = (List::from(dst), List::from(src));
+    // SAFETY: codegen passes only two lists of floats.
+    if unsafe { x.end > d.len() || y.end > s.len() } || (dst == src && x.start < y.end && y.start < x.end) {
         return 0;
     }
-    // SAFETY: aliases always share a header, and distinct headers own distinct
-    // buffers. Copy-on-write lists would break this and need another test. Checked
-    // ranges are nonempty and disjoint. f64 and i64 have identical size and
-    // alignment on this target, and every bit pattern is a valid float.
+    // SAFETY: two lists are never in the same memory. The checked ranges are inside the lists,
+    // not empty, and apart when both are the same list.
     let (d, s) = unsafe {
-        let d = std::slice::from_raw_parts_mut(d.items.cast::<f64>().add(x.start), x.len());
-        let s = std::slice::from_raw_parts(s.items.cast::<f64>().add(y.start), y.len());
+        let d = std::slice::from_raw_parts_mut(d.items::<f64>().add(x.start), x.len());
+        let s = std::slice::from_raw_parts(s.items::<f64>().add(y.start), y.len());
         (d, s)
     };
     #[cfg(target_arch = "x86_64")]

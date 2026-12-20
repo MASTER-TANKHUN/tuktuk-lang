@@ -365,18 +365,6 @@ impl Item for i64 {
     }
 }
 
-// The JIT uses signed byte offsets. Reject impossible lengths before reserving
-// storage, with the same rules for new lists and reused buffers.
-fn reserve_list<T>(items: &mut Vec<T>, len: i64, line: i64) -> usize {
-    let Some(size) = usize::try_from(len).ok().filter(|&n| {
-        std::alloc::Layout::array::<T>(n).is_ok() && items.try_reserve_exact(n).is_ok()
-    }) else {
-        fail(Failure::ListSize as i64, line, len, 0);
-        unreachable!("fail ends the process");
-    };
-    size
-}
-
 fn count(len: i64, line: i64) -> usize {
     usize::try_from(len).unwrap_or_else(|_| {
         fail(Failure::ListSize as i64, line, len, 0);
@@ -384,16 +372,22 @@ fn count(len: i64, line: i64) -> usize {
     })
 }
 
-pub extern "C" fn new_list<T: Item>(len: i64, fill: i64, line: i64) -> i64 {
+/// `old` is a list that nothing needs any more, to be used again, or 0 for a new one.
+pub extern "C" fn new_list<T: Item>(old: i64, len: i64, fill: i64, line: i64) -> i64 {
     let count = count(len, line);
-    let list = List::<T>::new(line);
-    if count > 0 {
-        // SAFETY: the header was just made, and then it has room for `count` items.
-        unsafe {
+    let list = if old == 0 { List::<T>::new(line) } else { old as *mut List<T> };
+    // SAFETY: the list is only used here, and has room for `count` items before they are written.
+    unsafe {
+        if count > (*list).capacity {
+            // Its items are of no use, so they shouldn't be copied to the new place.
+            if (*list).capacity > 0 {
+                memory::release((*list).items.cast(), (*list).capacity * size_of::<T>());
+                *list = List::EMPTY;
+            }
             (*list).reserve(count, 1, len, line);
-            std::slice::from_raw_parts_mut((*list).items.cast::<MaybeUninit<T>>(), count).fill(MaybeUninit::new(T::unpack(fill)));
-            (*list).len = count;
         }
+        std::slice::from_raw_parts_mut((*list).items.cast::<MaybeUninit<T>>(), count).fill(MaybeUninit::new(T::unpack(fill)));
+        (*list).len = count;
     }
     list as i64
 }
@@ -599,56 +593,6 @@ fn scalar_row(d: &mut [f64], s: &[f64], k: f64, sub: bool) {
             *x += k * y;
         }
     }
-}
-
-// Each site owns one Vec for this worker's lifetime. Code generation
-// finishes registering all sites before any header address reaches the JIT.
-// Only immediate, non-growing list operations may see these headers.
-struct Buffer<T> {
-    data: Vec<T>,
-    header: List<T>,
-}
-
-impl<T: Item> Buffer<T> {
-    fn empty() -> Self {
-        Self { data: Vec::new(), header: List::EMPTY }
-    }
-
-    fn reset(&mut self, len: i64, fill: i64, line: i64) -> i64 {
-        self.data.clear();
-        let size = reserve_list(&mut self.data, len, line);
-        self.data.resize(size, T::unpack(fill));
-        self.header = List { items: self.data.as_mut_ptr(), len: size, capacity: self.data.capacity() };
-        &raw mut self.header as i64
-    }
-}
-
-enum Slot {
-    Bytes(Buffer<u8>),
-    Words(Buffer<i64>),
-}
-
-thread_local! {
-    static BUFFERS: std::cell::RefCell<Vec<std::cell::RefCell<Slot>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub fn buffer_slot(bytes: bool) -> i64 {
-    let buffer = if bytes { Slot::Bytes(Buffer::empty()) } else { Slot::Words(Buffer::empty()) };
-    BUFFERS.with_borrow_mut(|slots| {
-        let id = slots.len();
-        slots.push(std::cell::RefCell::new(buffer));
-        id as i64
-    })
-}
-
-pub extern "C" fn reset_buffer(slot: i64, len: i64, fill: i64, line: i64) -> i64 {
-    BUFFERS.with_borrow(|slots| {
-        let mut buffer = slots[slot as usize].borrow_mut();
-        match &mut *buffer {
-            Slot::Bytes(b) => b.reset(len, fill, line),
-            Slot::Words(b) => b.reset(len, fill, line),
-        }
-    })
 }
 
 // ---- time

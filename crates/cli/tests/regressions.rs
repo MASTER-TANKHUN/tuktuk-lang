@@ -325,6 +325,38 @@ print(f(10))"#, "55");
 }
 
 #[test]
+fn a_list_in_a_loop_starts_afresh_wherever_the_last_one_went() {
+    prints("rounds", r#"
+fn change(var l: [int], i: int) { if i % 3 == 0 { l = [i] } else { push(l, i) } }
+fn early(n: int) -> int {
+  for i in 0..9 {
+    if i == n { return i }
+    for k in 0..2 {
+      var row = [i; n]
+      push(row, k)
+      if len(row) + i == 6 { return row[0] * 100 }
+      if k == i { break }
+    }
+  }
+  return -1
+}
+var kept: [[int]] = []
+var flags: [[bool]] = []
+for i in 0..6 {
+  var a = [i, i + 1]
+  var b: [int] = []
+  var c = [i % 2 == 0; 12 - 2 * i]
+  for k in 0..3 * (5 - i) { push(b, k) }
+  change(var a, i)
+  if i % 2 == 0 { push(kept, a); push(flags, c) } else { push(b, -1) }
+  if i == 4 { continue }
+  if i > 2 { var d = [0.5; i]; d[0] += float(len(b)); print("{a} {d}") }
+}
+print("{kept} {len(flags[0])} {len(flags[2])} {flags[2][3]}")
+print("{early(0)} {early(2)} {early(5)} {early(8)}")"#, "[3] [7.5, 0.5, 0.5]\n[5, 6, 5] [1.5, 0.5, 0.5, 0.5, 0.5]\n[[0], [2, 3, 2], [4, 5, 4]] 12 4 true\n0 2 0 8");
+}
+
+#[test]
 fn loop_buffer_preserves_evaluation_order_and_failure_sites() {
     prints("buffer-evaluation", r#"
 fn say(n: int) -> int { print(n); return n }

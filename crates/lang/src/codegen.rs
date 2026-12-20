@@ -47,15 +47,15 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 20] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 19] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
         ("join", runtime::join as *const u8, &[i, i], Some(i)),
         ("same_text", runtime::same_text as *const u8, &[i, i], Some(i)),
         ("text_len", runtime::text_len as *const u8, &[i], Some(i)),
-        ("new_list", runtime::new_list::<i64> as *const u8, &[i, i, i], Some(i)),
-        ("new_bytes", runtime::new_list::<u8> as *const u8, &[i, i, i], Some(i)),
+        ("new_list", runtime::new_list::<i64> as *const u8, &[i, i, i, i], Some(i)),
+        ("new_bytes", runtime::new_list::<u8> as *const u8, &[i, i, i, i], Some(i)),
         ("push", runtime::push::<i64> as *const u8, &[i, i, i], None),
         ("push_byte", runtime::push::<u8> as *const u8, &[i, i, i], None),
         ("new_rows", runtime::new_rows as *const u8, &[i, i, i, i], Some(i)),
@@ -66,7 +66,6 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         ("free_nested", runtime::free_nested as *const u8, &[i, i], None),
         ("push_row", runtime::push_row as *const u8, &[i, i, i, i], None),
         ("update_row", runtime::update_row as *const u8, &[i, i, i, i, i, i, types::F64, i], Some(i)),
-        ("reset_buffer", runtime::reset_buffer as *const u8, &[i, i, i, i], Some(i)),
         ("clock", runtime::clock as *const u8, &[], Some(types::F64)),
     ];
     for (name, address, _, _) in runtime {
@@ -132,10 +131,10 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             loops: Vec::new(),
             var_params: &function.var_params,
             lenders: Vec::new(),
-            scratch: &function.scratch,
             borrowed: &function.borrowed,
             moved: &function.moved,
             owned: Vec::new(),
+            kept: HashSet::new(),
             headers,
             items,
         };
@@ -252,11 +251,12 @@ struct Generator<'a> {
     /// The `var` parameters that aren't lists, each with where the caller keeps the value. They
     /// live in registers here, and go back when the function ends.
     lenders: Vec<(usize, Value)>,
-    scratch: &'a HashSet<usize>,
     borrowed: &'a HashSet<usize>,
     moved: &'a HashSet<usize>,
     /// The variables that own lists, for each open block. They are freed when it ends.
     owned: Vec<Vec<Owned>>,
+    /// Variables in a loop whose next list goes where the one from the round before was.
+    kept: HashSet<usize>,
     /// Where `continue` and `break` go, and how many blocks were open around the loop, innermost
     /// last.
     loops: Vec<(Block, Block, usize)>,
@@ -488,18 +488,14 @@ impl Generator<'_> {
                 let kind = self.int(tag(&value.ty, self.structs));
                 self.call_runtime("replace_list", &[list, new, kind]);
             }
+            TStmt::Let(local, value) if self.kept.contains(local) => {
+                let var = self.var(*local);
+                let old = self.b.use_var(var);
+                let new = self.plain_list(value, old);
+                self.b.def_var(var, new);
+            }
             TStmt::Let(local, value) | TStmt::Set(local, value) => {
-                let value = if let TKind::Repeat(item, count) = &value.kind && self.scratch.contains(local) {
-                    // Create the slot at compile time, but do every evaluation,
-                    // size check and fill at the original execution point.
-                    let slot = self.int(runtime::buffer_slot(item.ty == Type::Bool));
-                    let fill = self.bits(item);
-                    let count = self.expr(count);
-                    let line = self.int(value.line.into());
-                    self.call_runtime("reset_buffer", &[slot, count, fill, line]).expect("returns a list")
-                } else {
-                    self.expr(value)
-                };
+                let value = self.expr(value);
                 self.store_local(*local, &[value], &self.locals[*local], matches!(stmt, TStmt::Set(..)));
             }
             TStmt::SetField { local, field, value } => {
@@ -739,6 +735,8 @@ impl Generator<'_> {
         body: &[TStmt],
     ) {
         let [start, next, after] = [(); 3].map(|()| self.b.create_block());
+        self.owned.push(Vec::new());
+        self.keep_lists(body);
         condition(self, start, after);
 
         self.b.switch_to_block(start);
@@ -752,6 +750,29 @@ impl Generator<'_> {
         step(self, after);
         condition(self, start, after);
         self.b.switch_to_block(after);
+        self.free_owned(self.owned.len() - 1);
+        self.owned.pop();
+    }
+
+    /// Finds the variables of this loop that make a new list in every round. They hold on to it
+    /// until the loop ends, so that the next one can use the same memory.
+    fn keep_lists(&mut self, body: &[TStmt]) {
+        for stmt in body {
+            match stmt {
+                TStmt::Let(local, TExpr { ty, kind: TKind::List(_) | TKind::Repeat(..), .. }) if is_plain_list(ty) => {
+                    let none = self.int(0);
+                    self.b.def_var(self.var(*local), none);
+                    self.kept.insert(*local);
+                    let kept = Owned { vars: self.vars[*local].clone(), ty: ty.clone(), may_be_gone: true };
+                    self.owned.last_mut().expect("there is always an open block").push(kept);
+                }
+                TStmt::If(_, then, otherwise) => {
+                    self.keep_lists(then);
+                    self.keep_lists(otherwise);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn add_one(&mut self, var: Variable) {
@@ -824,7 +845,7 @@ impl Generator<'_> {
 
     /// A variable gets a value. `Set` frees the one it had before.
     fn store_local(&mut self, local: usize, values: &[Value], ty: &Type, again: bool) {
-        if owns(ty, self.shapes) && !self.borrowed.contains(&local) && !self.scratch.contains(&local) {
+        if owns(ty, self.shapes) && !self.borrowed.contains(&local) {
             let vars = self.vars[local].clone();
             let may_be_gone = self.moved.contains(&local);
             if again {
@@ -1267,21 +1288,6 @@ impl Generator<'_> {
                 }
                 list
             }
-            TKind::List(values) => {
-                let (len, zero, line) = (self.int(values.len() as i64), self.int(0), self.int(expr.line.into()));
-                // The items run first: they may be calls that take a while or stop the program.
-                let values: Vec<Value> = values.iter().map(|value| self.expr(value)).collect();
-                let bytes = self.item_type(expr) == Type::Bool;
-                let list = self.call_runtime(if bytes { "new_bytes" } else { "new_list" }, &[len, zero, line])?;
-                if !values.is_empty() {
-                    let items = self.header(list, runtime::ITEMS);
-                    for (i, value) in values.into_iter().enumerate() {
-                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
-                        self.b.ins().store(flags, value, items, i as i32 * if bytes { 1 } else { 8 });
-                    }
-                }
-                list
-            }
             TKind::Repeat(value, count) if owns(&value.ty, self.shapes) => {
                 let values = self.values(value);
                 let tys = self.word_types(&value.ty);
@@ -1301,12 +1307,9 @@ impl Generator<'_> {
                 let line = self.int(expr.line.into());
                 return self.call_runtime("new_rows", &[count, fill, width, line]);
             }
-            TKind::Repeat(value, count) => {
-                let ctor = if value.ty == Type::Bool { "new_bytes" } else { "new_list" };
-                let value = self.bits(value);
-                let count = self.expr(count);
-                let line = self.int(expr.line.into());
-                return self.call_runtime(ctor, &[count, value, line]);
+            TKind::List(_) | TKind::Repeat(..) => {
+                let new = self.int(0);
+                self.plain_list(expr, new)
             }
             TKind::If(condition, then, otherwise) => {
                 if let Some(value) = self.select(condition, then, otherwise) {
@@ -1324,6 +1327,35 @@ impl Generator<'_> {
                 result
             }
         })
+    }
+
+    /// A list whose items take one machine value each. `old` is a list to use again, or 0.
+    fn plain_list(&mut self, expr: &TExpr, old: Value) -> Value {
+        let bytes = self.item_type(expr) == Type::Bool;
+        let make = if bytes { "new_bytes" } else { "new_list" };
+        let line = self.int(expr.line.into());
+        match &expr.kind {
+            TKind::Repeat(value, count) => {
+                let fill = self.bits(value);
+                let count = self.expr(count);
+                self.call_runtime(make, &[old, count, fill, line]).expect("returns a list")
+            }
+            TKind::List(values) => {
+                let (len, zero) = (self.int(values.len() as i64), self.int(0));
+                // The items run first: they may be calls that take a while or stop the program.
+                let values: Vec<Value> = values.iter().map(|value| self.expr(value)).collect();
+                let list = self.call_runtime(make, &[old, len, zero, line]).expect("returns a list");
+                if !values.is_empty() {
+                    let items = self.header(list, runtime::ITEMS);
+                    for (i, value) in values.into_iter().enumerate() {
+                        let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
+                        self.b.ins().store(flags, value, items, i as i32 * if bytes { 1 } else { 8 });
+                    }
+                }
+                list
+            }
+            _ => unreachable!("only these make a list from its items"),
+        }
     }
 
     fn builtin(&mut self, builtin: Builtin, args: &[TExpr], line: u32) -> Option<Value> {
@@ -1526,6 +1558,11 @@ impl Generator<'_> {
             }
         }
     }
+}
+
+/// A list of ints, floats or bools, which can be written over without a look at what was there.
+fn is_plain_list(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) if matches!(**item, Type::Int | Type::Float | Type::Bool))
 }
 
 /// The same calculation, written the same way. Only kinds that give the same value each time and

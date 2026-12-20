@@ -383,6 +383,42 @@ fn compound_assignment_evaluates_the_index_once() {
 }
 
 #[test]
+fn many_lists_grow_side_by_side() {
+    // Lists of every kind pass through many sizes while their neighbours do the same.
+    let source = r#"struct Pair { a: int, b: bool }
+let ints: [[int]] = []
+let bools: [[bool]] = []
+let pairs: [[Pair]] = []
+for i in 0..300 {
+  push(ints, [])
+  push(bools, [i % 2 == 0; i % 9])
+  push(pairs, [])
+}
+for n in 0..150 {
+  for i in n + 1..300 {
+    push(ints[i], i * 1000 + n)
+    push(bools[i], (i + n) % 3 == 0)
+    push(pairs[i], Pair(a: i - n, b: n > 70))
+  }
+}
+var wrong = 0
+for i in 0..300 {
+  let count = min(i, 150)
+  let start = i % 9
+  if len(ints[i]) != count or len(bools[i]) != count + start or len(pairs[i]) != count { wrong += 1 }
+  for n in 0..start { if bools[i][n] != (i % 2 == 0) { wrong += 1 } }
+  for n in 0..count {
+    if ints[i][n] != i * 1000 + n or bools[i][start + n] != ((i + n) % 3 == 0) { wrong += 1 }
+    if pairs[i][n].a != i - n or pairs[i][n].b != (n > 70) { wrong += 1 }
+  }
+}
+print(wrong)
+let none: [bool] = []
+print(none)"#;
+    prints(source, "0\n[]");
+}
+
+#[test]
 fn a_value_that_grows_the_list_does_not_break_the_write() {
     prints("let xs = [1]\nfn grow(l: [int]) -> int { for i in 0..1000 { push(l, i) }; return 5 }\nxs[0] = grow(xs)\nprint(xs[0])\nprint(len(xs))", "5\n1001");
 }

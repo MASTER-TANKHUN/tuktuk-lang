@@ -7,10 +7,11 @@
 //! can run anything that stays open, such as a server.
 
 use crate::error::json_text;
+use crate::memory;
 use crate::topics::topic;
 use std::fmt::Write as _;
 use std::io::{BufWriter, IsTerminal, Stdout, Write, stdout};
-use std::mem::ManuallyDrop;
+use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -313,9 +314,37 @@ const _: () = assert!(LEN == std::mem::offset_of!(List<u8>, len) as i32);
 const _: () = assert!(CAPACITY == std::mem::offset_of!(List<u8>, capacity) as i32);
 
 impl<T> List<T> {
-    fn store(&mut self, items: Vec<T>) {
-        let mut items = ManuallyDrop::new(items);
-        *self = List { items: items.as_mut_ptr(), len: items.len(), capacity: items.capacity() };
+    const EMPTY: Self = List { items: std::ptr::dangling_mut(), len: 0, capacity: 0 };
+
+    /// A header that stays in place while the items move, because lists are shared.
+    fn new(line: i64) -> *mut Self {
+        // SAFETY: there is no old block, and a header has three fields.
+        let list = unsafe { memory::resize(std::ptr::null_mut(), 0, size_of::<Self>()) }.cast::<Self>();
+        if list.is_null() {
+            fail(Failure::ListSize as i64, line, 0, 0);
+        }
+        // SAFETY: the block was just made for one header.
+        unsafe { list.write(Self::EMPTY) };
+        list
+    }
+
+    /// Makes room for `capacity` items of `width` values each. `wanted` goes into the error.
+    fn reserve(&mut self, capacity: usize, width: usize, wanted: i64, line: i64) {
+        let size = width * size_of::<T>();
+        let bytes = capacity.checked_mul(size).filter(|&bytes| bytes < isize::MAX as usize - 7);
+        // SAFETY: the old block was made here with the same item size.
+        let items = bytes.map(|bytes| unsafe { memory::resize(self.items.cast(), self.capacity * size, bytes) });
+        match items {
+            Some(items) if !items.is_null() => self.items = items.cast(),
+            _ => fail(Failure::ListSize as i64, line, wanted, 0),
+        }
+        self.capacity = capacity;
+    }
+
+    /// Twice the room. A first block for bools fills all 8 bytes it gets anyway.
+    fn grow(&mut self, width: usize, line: i64) {
+        let capacity = (self.capacity * 2).max(4).max(8 / size_of::<T>());
+        self.reserve(capacity, width, (self.len as i64).saturating_add(1), line);
     }
 }
 
@@ -347,88 +376,69 @@ fn reserve_list<T>(items: &mut Vec<T>, len: i64, line: i64) -> usize {
     size
 }
 
-pub extern "C" fn new_list<T: Item>(len: i64, fill: i64, line: i64) -> i64 {
-    let mut items = Vec::new();
-    let size = reserve_list(&mut items, len, line);
-    items.resize(size, T::unpack(fill));
-    let mut list = Box::new(List { items: std::ptr::null_mut(), len: 0, capacity: 0 });
-    list.store(items);
-    Box::into_raw(list) as i64
+fn count(len: i64, line: i64) -> usize {
+    usize::try_from(len).unwrap_or_else(|_| {
+        fail(Failure::ListSize as i64, line, len, 0);
+        unreachable!("fail ends the process")
+    })
 }
 
+pub extern "C" fn new_list<T: Item>(len: i64, fill: i64, line: i64) -> i64 {
+    let count = count(len, line);
+    let list = List::<T>::new(line);
+    if count > 0 {
+        // SAFETY: the header was just made, and then it has room for `count` items.
+        unsafe {
+            (*list).reserve(count, 1, len, line);
+            std::slice::from_raw_parts_mut((*list).items.cast::<MaybeUninit<T>>(), count).fill(MaybeUninit::new(T::unpack(fill)));
+            (*list).len = count;
+        }
+    }
+    list as i64
+}
+
+/// Only for a full list, like `push_row`: compiled code writes the item itself while there is room.
 pub extern "C" fn push<T: Item>(target: i64, value: i64, line: i64) {
-    // SAFETY: the checker selects the same T as the constructor. These fields came from a Vec<T> taken apart by `store`,
-    // and no other reference to this list exists during the call.
+    // SAFETY: the checker selects the same T as the constructor, and no other reference to this
+    // list exists during the call.
     unsafe {
         let list = &mut *(target as *mut List<T>);
-        let mut items = Vec::from_raw_parts(list.items, list.len, list.capacity);
-        if items.try_reserve(1).is_err() {
-            fail(Failure::ListSize as i64, line, (list.len as i64).saturating_add(1), 0);
-        }
-        items.push(T::unpack(value));
-        list.store(items);
+        list.grow(1, line);
+        list.items.add(list.len).write(T::unpack(value));
+        list.len += 1;
     }
 }
 
-// A list of structs keeps `width` words for each item, so its length and capacity count items
-// while the memory holds words. It has its own exact layouts instead of a Vec.
-fn resize_rows(list: &mut List<i64>, capacity: usize, width: usize, wanted: i64, line: i64) {
-    let layout = |items: usize| items.checked_mul(width).and_then(|words| std::alloc::Layout::array::<i64>(words).ok());
-    let Some(new) = layout(capacity) else {
-        fail(Failure::ListSize as i64, line, wanted, 0);
-        unreachable!("fail ends the process");
-    };
-    // SAFETY: the old layout is the one it was made with, and both have a size above zero.
-    let items = unsafe {
-        if list.capacity == 0 {
-            std::alloc::alloc(new)
-        } else {
-            std::alloc::realloc(list.items.cast(), layout(list.capacity).expect("it fit before"), new.size())
-        }
-    };
-    if items.is_null() {
-        fail(Failure::ListSize as i64, line, wanted, 0);
-    }
-    list.items = items.cast();
-    list.capacity = capacity;
-}
-
+/// A list of structs keeps `width` words for each item, and its length and capacity count items.
 /// `fill` is the address of one struct to copy into every item, or 0 to leave them for the caller.
 pub extern "C" fn new_rows(len: i64, fill: i64, width: i64, line: i64) -> i64 {
-    let width = width as usize;
-    let mut list = Box::new(List::<i64> { items: std::ptr::null_mut(), len: 0, capacity: 0 });
-    let Ok(count) = usize::try_from(len) else {
-        fail(Failure::ListSize as i64, line, len, 0);
-        unreachable!("fail ends the process");
-    };
+    let (count, width) = (count(len, line), width as usize);
+    let list = List::<i64>::new(line);
     if count > 0 {
-        resize_rows(&mut list, count, width, len, line);
-        // SAFETY: the memory was just made for `count` items of `width` words. `fill` points at one.
+        // SAFETY: the header was just made, and then it has room for `count` items of `width`
+        // words. `fill` points at one.
         unsafe {
+            (*list).reserve(count, width, len, line);
             for i in 0..count {
                 if fill == 0 {
-                    std::ptr::write_bytes(list.items.add(i * width), 0, width);
+                    std::ptr::write_bytes((*list).items.add(i * width), 0, width);
                 } else {
-                    std::ptr::copy_nonoverlapping(fill as *const i64, list.items.add(i * width), width);
+                    std::ptr::copy_nonoverlapping(fill as *const i64, (*list).items.add(i * width), width);
                 }
             }
+            (*list).len = count;
         }
     }
-    list.len = count;
-    Box::into_raw(list) as i64
+    list as i64
 }
 
-/// Only for a full list: compiled code writes the item itself while there is room.
 pub extern "C" fn push_row(target: i64, value: i64, width: i64, line: i64) {
     let width = width as usize;
     // SAFETY: the checker made sure this is a list of structs `width` words wide, and `value`
     // points at one of them.
     unsafe {
         let list = &mut *(target as *mut List<i64>);
-        if list.len == list.capacity {
-            let capacity = list.capacity.saturating_mul(2).max(4);
-            resize_rows(list, capacity, width, (list.len as i64).saturating_add(1), line);
-        }
+        list.grow(width, line);
         std::ptr::copy_nonoverlapping(value as *const i64, list.items.add(list.len * width), width);
         list.len += 1;
     }
@@ -497,7 +507,7 @@ struct Buffer<T> {
 
 impl<T: Item> Buffer<T> {
     fn empty() -> Self {
-        Self { data: Vec::new(), header: List { items: std::ptr::null_mut(), len: 0, capacity: 0 } }
+        Self { data: Vec::new(), header: List::EMPTY }
     }
 
     fn reset(&mut self, len: i64, fill: i64, line: i64) -> i64 {

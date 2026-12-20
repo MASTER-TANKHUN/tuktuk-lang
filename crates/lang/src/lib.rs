@@ -8,6 +8,7 @@ mod checker;
 mod codegen;
 mod error;
 mod lexer;
+mod memory;
 mod parser;
 mod profile;
 mod runtime;

@@ -1,22 +1,23 @@
 //! Every list belongs to one variable, field or item, so two names never share one. This pass
-//! decides how a list gets into a new place. It walks each function backwards, so that at every
+//! decides how a list, or a text, gets into a new place. It walks each function backwards, so that at every
 //! point it knows which variables are still needed:
 //!
 //! - a variable that nothing needs afterwards hands its list over (`TKind::Move`);
 //! - `let row = grid[0]` only looks at the list while `grid` stays the same (`borrowed`);
-//! - anything else gets a copy (`TKind::Copy`).
+//! - anything else gets a copy (`TKind::Copy`). A copy of a text is only counted, because texts
+//!   never change.
 
-use crate::ast::Type;
+use crate::ast::{Op, Type};
 use crate::checker::{Builtin, TExpr, TFunction, TKind, TStmt, TStruct};
 use std::collections::{HashMap, HashSet};
 
 /// Whether a value of this type owns memory that a plain copy of its words would share.
 pub fn owns(ty: &Type, structs: &[TStruct]) -> bool {
     match ty {
-        Type::List(_) => true,
+        Type::List(_) | Type::Text => true,
         Type::Struct(name) => {
             let def = structs.iter().find(|s| s.name == *name).expect("the checker knows every struct");
-            def.fields.iter().any(|(_, ty)| matches!(ty, Type::List(_)))
+            def.fields.iter().any(|(_, ty)| matches!(ty, Type::List(_) | Type::Text))
         }
         _ => false,
     }
@@ -114,10 +115,11 @@ fn find_sources(body: &[TStmt], pass: &mut Pass) {
     }
 }
 
-/// Reading this gives a list that stays where it is, instead of a new one.
+/// Reading this gives a list or text that stays where it is, instead of a new one. The program
+/// itself keeps the texts written in it.
 pub fn is_place(expr: &TExpr) -> bool {
     match &expr.kind {
-        TKind::Local(_) => true,
+        TKind::Local(_) | TKind::Text(_) => true,
         TKind::Index(base, _) | TKind::Field(base, _) => is_place(base),
         TKind::If(_, then, otherwise) => is_place(then) && is_place(otherwise),
         _ => false,
@@ -241,10 +243,10 @@ impl Pass<'_> {
                 self.change(*local);
                 self.take(value);
             }
-            TStmt::SetItem { list, index, value, .. } => {
+            TStmt::SetItem { list, index, op, value, .. } => {
                 self.change_place(list);
                 self.hold(list);
-                self.take(value);
+                if op.is_some() { self.look(value) } else { self.take(value) }
                 self.look(index);
                 self.look(list);
             }
@@ -358,7 +360,13 @@ impl Pass<'_> {
                 _ => self.look(base),
             },
             TKind::Negate(inner) | TKind::Not(inner) | TKind::Var(inner) => self.look(inner),
+            // A text takes the next part over the end of its own memory when it can.
+            TKind::Binary(Op::Add, left, right) if !plain => {
+                self.look(right);
+                self.take(left);
+            }
             TKind::Binary(_, left, right) => {
+                self.hold(left);
                 self.look(right);
                 self.look(left);
             }

@@ -47,13 +47,15 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 18] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 20] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
         ("join", runtime::join as *const u8, &[i, i], Some(i)),
         ("same_text", runtime::same_text as *const u8, &[i, i], Some(i)),
         ("text_len", runtime::text_len as *const u8, &[i], Some(i)),
+        ("share_text", runtime::share_text as *const u8, &[i], Some(i)),
+        ("free_text", runtime::free_text as *const u8, &[i], None),
         ("new_list", runtime::new_list::<i64> as *const u8, &[i, i, i, i], Some(i)),
         ("new_bytes", runtime::new_list::<u8> as *const u8, &[i, i, i, i], Some(i)),
         ("push", runtime::push::<i64> as *const u8, &[i, i, i], Some(i)),
@@ -509,17 +511,19 @@ impl Generator<'_> {
                 // The value comes first, so its errors do too.
                 let address = self.item_address(list, index, &item, *line);
                 let offset = field.map_or(0, |field| 8 * field as i32);
-                let before = if owns(ty, self.shapes) {
+                // Joining takes the old text over.
+                let before = if op.is_none() && owns(ty, self.shapes) {
                     let tys = self.word_types(ty);
                     tys.iter().enumerate().map(|(i, ty)| self.load_at(address, offset + 8 * i as i32, ty)).collect()
                 } else {
                     Vec::new()
                 };
+                let given = values;
                 let values = match op {
-                    None => values,
+                    None => given.clone(),
                     Some(op) => {
                         let current = self.load_at(address, offset, ty);
-                        vec![self.binary(*op, ty, current, values[0], *line, None)]
+                        vec![self.binary(*op, ty, current, given[0], *line, None)]
                     }
                 };
                 match (self.fields(&item), field) {
@@ -531,6 +535,9 @@ impl Generator<'_> {
                     }
                 }
                 self.free(&before, ty, false);
+                if op.is_some() {
+                    self.free_temporary(value, &given);
+                }
             }
             TStmt::Expr(expr) if owns(&expr.ty, self.shapes) => {
                 let values = self.values(expr);
@@ -865,6 +872,9 @@ impl Generator<'_> {
     /// Frees the lists in a value that has no place any more.
     fn free(&mut self, values: &[Value], ty: &Type, may_be_gone: bool) {
         for (&list, ty) in values.iter().zip(&self.word_types(ty)) {
+            if *ty == Type::Text {
+                self.for_long_text(list, |g| _ = g.call_runtime("free_text", &[list]));
+            }
             let Type::List(item) = ty else { continue };
             let after = may_be_gone.then(|| {
                 let [there, after] = [(); 2].map(|()| self.b.create_block());
@@ -886,6 +896,17 @@ impl Generator<'_> {
         }
     }
 
+    /// Short texts are all in their handle, so there is nothing to do for them.
+    fn for_long_text(&mut self, text: Value, work: impl FnOnce(&mut Self)) {
+        let [long, after] = [(); 2].map(|()| self.b.create_block());
+        let is_short = self.b.ins().band_imm_u(text, 1);
+        self.b.ins().brif(is_short, after, &[], long, &[]);
+        self.b.switch_to_block(long);
+        work(self);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+    }
+
     /// Frees a value that was only needed for a moment, unless it belongs to a variable.
     fn free_temporary(&mut self, expr: &TExpr, values: &[Value]) {
         if owns(&expr.ty, self.shapes) && !is_place(expr) {
@@ -902,10 +923,12 @@ impl Generator<'_> {
             _ => unreachable!("only a variable or one of its fields moves"),
         };
         for (var, ty) in vars.into_iter().zip(self.word_types(&place.ty)) {
-            if matches!(ty, Type::List(_)) {
-                let gone = self.int(0);
-                self.b.def_var(var, gone);
-            }
+            let gone = match ty {
+                Type::List(_) => self.int(0),
+                Type::Text => self.int(runtime::NO_TEXT),
+                _ => continue,
+            };
+            self.b.def_var(var, gone);
         }
         values
     }
@@ -1171,6 +1194,8 @@ impl Generator<'_> {
                 let tys = self.word_types(&place.ty);
                 (self.load_fields(address, &tys), Some((list, from)))
             }
+            // Short texts in the program are only a number.
+            TKind::Text(text) if text.len() <= 7 => return self.values(place),
             _ => (self.values(place), None),
         };
         let tys = self.word_types(&place.ty);
@@ -1181,8 +1206,12 @@ impl Generator<'_> {
         copies
     }
 
-    /// A list of its own with the same items. Other values are copies already.
+    /// A list of its own with the same items, or one more use of a text. Other values are copies
+    /// already.
     fn copy(&mut self, value: Value, ty: &Type, line: u32) -> Value {
+        if *ty == Type::Text {
+            self.for_long_text(value, |g| _ = g.call_runtime("share_text", &[value]));
+        }
         if !matches!(ty, Type::List(_)) {
             return value;
         }
@@ -1197,7 +1226,7 @@ impl Generator<'_> {
             TKind::Int(n) => self.int(*n),
             TKind::Float(n) => self.b.ins().f64const(*n),
             TKind::Bool(b) => self.b.ins().iconst(types::I8, i64::from(*b)),
-            TKind::Text(text) => self.int(runtime::new_text(text.clone())),
+            TKind::Text(text) => self.int(runtime::written_text(text)),
             TKind::Local(local) => self.b.use_var(self.var(*local)),
             TKind::Move(inner) => self.hand_over(inner)[0],
             TKind::Copy(inner) => self.copy_of(inner)[0],
@@ -1237,10 +1266,14 @@ impl Generator<'_> {
                     TKind::Int(n) => Some(n),
                     _ => None,
                 };
-                let ty = &left.ty;
-                let left = self.expr(left);
-                let right = self.expr(right);
-                self.binary(*op, ty, left, right, expr.line, constant)
+                let [l, r] = [left, right].map(|side| self.expr(side));
+                let value = self.binary(*op, &left.ty, l, r, expr.line, constant);
+                // Joining takes the left side over.
+                if *op != Op::Add {
+                    self.free_temporary(left, &[l]);
+                }
+                self.free_temporary(right, &[r]);
+                value
             }
             TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).first().copied(),
             TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
@@ -1367,10 +1400,11 @@ impl Generator<'_> {
             }
             Builtin::Len => {
                 let value = self.expr(&args[0]);
-                if args[0].ty == Type::Text {
-                    return self.call_runtime("text_len", &[value]);
-                }
-                let len = self.header(value, runtime::LEN);
+                let len = if args[0].ty == Type::Text {
+                    self.call_runtime("text_len", &[value]).expect("returns a number")
+                } else {
+                    self.header(value, runtime::LEN)
+                };
                 self.free_temporary(&args[0], &[value]);
                 Some(len)
             }

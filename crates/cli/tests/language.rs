@@ -312,6 +312,58 @@ fn a_name_for_part_of_a_list_keeps_what_it_saw() {
 }
 
 #[test]
+fn a_long_text_is_shared_without_anyone_noticing() {
+    // Texts up to 7 bytes are kept in another way, so each case goes past that size, or across it.
+    let start = "fn twice(t: text) -> text { return t + t }\nfn same(t: text) -> text { return t }\nfn add(var t: text, more: text) -> text { let old = t; t += more; t = t + \"!\"; return old }\n";
+    for word in ["", "a", "1234567", "12345678", "ที่", "ตุ๊กตุ๊กคันที่หนึ่ง"] {
+        let w = word;
+        let program = format!(r#"{start}var s = "{w}"
+var t = s
+t += "-"
+s = s + s
+s += s
+let u = s
+s += t + t
+var l = [s, t, u, t, "{w}"]
+l[1] += "?"
+l[4] = l[1] + l[4]
+l[3] += l[3]
+push(l, l[0])
+var all = ""
+for x in l {{ all += x; if len(all) > 400 {{ break }} }}
+print(s); print(t); print(u); print(l); print(all)
+let more = s + u
+print(add(var s, more)); print(add(var l[2], "{w}")); print(s); print(l[2])
+let v = if len(s) > 3 {{ same(s) }} else {{ "other" }}
+s = twice(same(v)) + pop(l)
+print(v); print(s); print(len(twice(u))); print(twice(v) == s); print("{{v}}" == v)"#);
+        let tt = format!("{w}-");
+        let s1 = w.repeat(4);
+        let s2 = format!("{s1}{tt}{tt}");
+        let l1 = format!("{tt}?");
+        let mut l = vec![s2.clone(), l1.clone(), s1.clone(), tt.repeat(2), format!("{l1}{w}"), s2.clone()];
+        let show = |l: &[String]| format!("[{}]", l.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(", "));
+        let mut all = String::new();
+        for x in &l {
+            all += x;
+            if all.chars().count() > 400 { break }
+        }
+        let s3 = format!("{s2}{s2}{s1}!");
+        let l2 = format!("{s1}{w}!");
+        let mut expected = format!("{s2}\n{tt}\n{s1}\n{}\n{all}\n{s2}\n{s1}\n{s3}\n{l2}\n", show(&l));
+        let last = l.pop().unwrap();
+        let s4 = format!("{s3}{s3}{last}");
+        expected += &format!("{s3}\n{s4}\n{}\n{}\ntrue", s1.chars().count() * 2, last.is_empty());
+        prints(&program, &expected);
+    }
+    // One side is held while the other uses it for the last time, and `str` of a text is the text.
+    prints("fn all(l: [text]) -> text { var s = \"\"; for t in l { s += t }; return s }\nfn f() -> bool { let t = \"nine bytes\" + str(2); return t == all([t]) }\nfn g() -> text { let t = \"nine bytes\" + str(1); let u = str(t); return str(u) + str(all([u]) == t) }\nprint(\"{f()} {g()} {str(g()) != g()}\")", "true nine bytes1true false");
+    // In a struct, and built up over a loop that keeps some of it on the way.
+    prints("struct P { name: text, tags: [text], n: int }\nvar p = P(name: \"somewhere far\", tags: [\"a long tag here\"], n: 1)\nvar q = p\nq.name += \" away\"\np.tags[0] += \" too\"\npush(q.tags, p.name + q.name)\nlet ps = [p, q, p]\nprint(\"{ps}\")\nvar steps: [text] = []\nvar line = \"\"\nfor i in 0..12 { line += \"{i},\"; if i % 5 == 4 { push(steps, line) }; if i == 10 { line = \"new \" } }\nprint(\"{steps} {line}\")\nprint([\"a longer text\"; 2])\nlet none = [\"a longer text\"; 0]\nprint(len(none))",
+        "[P(name: \"somewhere far\", tags: [\"a long tag here too\"], n: 1), P(name: \"somewhere far away\", tags: [\"a long tag here\", \"somewhere farsomewhere far away\"], n: 1), P(name: \"somewhere far\", tags: [\"a long tag here too\"], n: 1)]\n[\"0,1,2,3,4,\", \"0,1,2,3,4,5,6,7,8,9,\"] new 11,\n[\"a longer text\", \"a longer text\"]\n0");
+}
+
+#[test]
 fn a_list_stays_while_anything_still_needs_it() {
     let start = "struct B { items: [int], n: int }\nfn total(g: [[int]]) -> int { var t = 0; for r in g { for x in r { t += x } }; return t }\nfn both(l: [int], n: int) -> int { return len(l) * 100 + n }\nfn make(n: int) -> [int] { return [n; n] }\nfn grid() -> [[int]] { return [[1, 2], [3]] }\nfn boxed(n: int) -> B { return B(items: make(n), n: n) }\n";
     let program = |body: &str, expected: &str| prints(&format!("{start}{body}"), expected);

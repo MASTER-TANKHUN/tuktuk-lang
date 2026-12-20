@@ -95,8 +95,6 @@ in Rust. Run `python bench/city/run.py` to repeat it.
 
 ## Known limits
 
-- Texts longer than 7 bytes are never freed while a program runs. Lists are, as soon as nothing can use
-  them any more.
 - No maps, modules or file access yet. A struct can't hold another struct directly.
 - Only tested on 64-bit Windows.
 

@@ -161,6 +161,14 @@ fn checking_time_grows_with_the_file_not_its_square() {
 }
 
 #[test]
+fn a_text_built_in_pieces_is_not_copied_for_each_one() {
+    let start = std::time::Instant::now();
+    prints("pieces", "var s = \"\"\nfor i in 0..200_000 { s += \"piece number {i % 10}; \" }\nprint(len(s))", "3200000");
+    let seconds = start.elapsed().as_secs_f64();
+    assert!(seconds < 5.0, "{seconds:.1} s for 200,000 pieces");
+}
+
+#[test]
 fn typed_list_storage_survives_growth_and_copies() {
     prints("widths", r#"
 var flags = [true; 9]

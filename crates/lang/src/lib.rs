@@ -79,7 +79,8 @@ fn execute(file: &str, source: &str, profiling: bool) -> Result<(), Vec<Error>> 
             compiled.run();
             runtime::flush();
         }
-        debug_assert_eq!(memory::live(), 0, "every list must be freed exactly once");
+        runtime::free_written();
+        debug_assert_eq!(memory::live(), 0, "every list and text must be freed exactly once");
         Ok(())
     })
 }

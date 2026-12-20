@@ -2,9 +2,6 @@
 //!
 //! Every value travels as 64 bits: an int, the bits of a float, 0 or 1 for a bool, or a
 //! tagged text handle or list pointer. The checker has already verified the type.
-//!
-//! shortcut: long texts accumulate during a run. They must be freed before Tuktuk can run
-//! anything that stays open, such as a server.
 
 use crate::error::json_text;
 use crate::memory;
@@ -210,12 +207,25 @@ fn show_list<T: Item>(out: &mut String, value: i64, tag: i64) -> std::fmt::Resul
 
 // ---- text
 
-// Odd handles store up to 7 UTF-8 bytes, including embedded zeroes. Even
-// handles index an immutable string table. Compilation and execution share
-// a fresh worker thread (lib.rs); all long texts leave with that thread.
-thread_local! {
-    static TEXTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+/// The start of a text that is longer than 7 bytes. Its bytes follow. Texts never change while more
+/// than one place uses them, so places can share one block, and the last of them frees it.
+#[repr(C)]
+struct TextHeader {
+    users: usize,
+    len: usize,
+    /// Bytes there is room for.
+    capacity: usize,
 }
+
+// An odd handle stores up to 7 UTF-8 bytes itself, including embedded zeroes. An even one is the
+// address of a `TextHeader`.
+thread_local! {
+    /// The long texts written in the program. The code uses them until it ends.
+    static WRITTEN: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What a variable holds after its text moved somewhere else.
+pub const NO_TEXT: i64 = 1;
 
 fn short(a: &str, b: &str) -> i64 {
     let n = a.len() + b.len();
@@ -226,29 +236,104 @@ fn short(a: &str, b: &str) -> i64 {
     i64::from_le_bytes(bytes)
 }
 
-pub fn new_text(text: String) -> i64 {
-    if text.len() <= 7 {
-        return short(&text, "");
+fn is_long(handle: i64) -> bool {
+    handle & 1 == 0
+}
+
+/// Moves a long text to a block with room for `capacity` bytes, or makes a new empty one from null.
+///
+/// SAFETY: nobody else uses `old`.
+unsafe fn resize_text(old: *mut TextHeader, capacity: usize) -> *mut TextHeader {
+    unsafe {
+        let had = if old.is_null() { 0 } else { size_of::<TextHeader>() + (*old).capacity };
+        let want = size_of::<TextHeader>() + capacity;
+        let text = memory::resize(old.cast(), had, want).cast::<TextHeader>();
+        if text.is_null() {
+            std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align_unchecked(want, 8));
+        }
+        if had == 0 {
+            (*text).users = 1;
+            (*text).len = 0;
+        }
+        (*text).capacity = capacity;
+        text
     }
-    TEXTS.with_borrow_mut(|table| {
-        let id = table.len() as i64;
-        table.push(text);
-        id * 2
-    })
+}
+
+/// SAFETY: there is room, and nobody else uses `text`.
+unsafe fn append(text: *mut TextHeader, more: &str) {
+    unsafe {
+        let end = text.add(1).cast::<u8>().add((*text).len);
+        end.copy_from_nonoverlapping(more.as_ptr(), more.len());
+        (*text).len += more.len();
+    }
+}
+
+fn new_text(parts: [&str; 2]) -> i64 {
+    let len = parts[0].len() + parts[1].len();
+    if len <= 7 {
+        return short(parts[0], parts[1]);
+    }
+    // SAFETY: the new block has room for both parts.
+    unsafe {
+        let text = resize_text(std::ptr::null_mut(), len);
+        parts.into_iter().for_each(|part| append(text, part));
+        text as i64
+    }
+}
+
+/// A text in the program itself, which no place in it owns.
+pub fn written_text(text: &str) -> i64 {
+    let handle = new_text([text, ""]);
+    if is_long(handle) {
+        WRITTEN.with_borrow_mut(|texts| texts.push(handle));
+    }
+    handle
+}
+
+/// After the program has ended.
+pub fn free_written() {
+    WRITTEN.take().into_iter().for_each(|text| free_text(text));
 }
 
 fn with_text<R>(handle: i64, read: impl FnOnce(&str) -> R) -> R {
-    if handle & 1 == 0 {
-        return TEXTS.with_borrow(|table| read(&table[(handle / 2) as usize]));
+    if is_long(handle) {
+        let text = handle as *const TextHeader;
+        // SAFETY: the place this handle came from still uses the text, which was made from whole
+        // pieces of UTF-8 and doesn't change meanwhile.
+        return read(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(text.add(1).cast(), (*text).len)) });
     }
     let bytes = handle.to_le_bytes();
     let end = 1 + usize::from(bytes[0] / 2);
     read(std::str::from_utf8(&bytes[1..end]).expect("a complete short text"))
 }
 
+/// One more place uses this text.
+pub extern "C" fn share_text(handle: i64) -> i64 {
+    if is_long(handle) {
+        // SAFETY: the place it is shared from uses it, so it is there.
+        unsafe { (*(handle as *mut TextHeader)).users += 1 };
+    }
+    handle
+}
+
+/// One place less.
+pub extern "C" fn free_text(handle: i64) {
+    if is_long(handle) {
+        let text = handle as *mut TextHeader;
+        // SAFETY: this place was counted, so the text is there. The last one takes it away.
+        unsafe {
+            (*text).users -= 1;
+            if (*text).users == 0 {
+                memory::release(text.cast(), size_of::<TextHeader>() + (*text).capacity);
+            }
+        }
+    }
+}
+
 pub extern "C" fn to_text(value: i64, tag: i64) -> i64 {
-    if tag == 3 {
-        return value;
+    if tag == TEXT {
+        return share_text(value);
     }
     if tag == 2 {
         return short(if value != 0 { "true" } else { "false" }, "");
@@ -263,24 +348,30 @@ pub extern "C" fn to_text(value: i64, tag: i64) -> i64 {
     }
     let mut out = String::new();
     show(&mut out, value, tag, false);
-    new_text(out)
+    new_text([&out, ""])
 }
 
+/// `b` goes after `a`, which this takes over: when nobody else uses `a`, it grows where it is, so
+/// that a long text can be built piece by piece.
 pub extern "C" fn join(a: i64, b: i64) -> i64 {
-    // Release both read borrows before inserting a long result.
-    with_text(a, |x| {
-        with_text(b, |y| {
-            if x.is_empty() {
-                Ok(b)
-            } else if y.is_empty() {
-                Ok(a)
-            } else if x.len() + y.len() <= 7 {
-                Ok(short(x, y))
-            } else {
-                Err([x, y].concat())
+    with_text(b, |more| {
+        if more.is_empty() {
+            return a;
+        }
+        let text = a as *mut TextHeader;
+        // SAFETY: `a` is used by the caller, who gives it up. With one user, that can't be `b`.
+        unsafe {
+            if is_long(a) && (*text).users == 1 {
+                let len = (*text).len + more.len();
+                let text = if len > (*text).capacity { resize_text(text, len.max(2 * (*text).capacity)) } else { text };
+                append(text, more);
+                return text as i64;
             }
-        })
-    }).unwrap_or_else(new_text)
+        }
+        let joined = with_text(a, |start| new_text([start, more]));
+        free_text(a);
+        joined
+    })
 }
 
 pub extern "C" fn same_text(a: i64, b: i64) -> i64 {
@@ -429,17 +520,17 @@ pub extern "C" fn new_list<T: Item>(old: i64, len: i64, fill: i64, line: i64) ->
     list.bits()
 }
 
-/// How a list keeps items with this tag: the bytes for each, and the lists inside one, each with
-/// its place and tag.
+/// How a list keeps items with this tag: the bytes for each, and the texts and lists inside one,
+/// each with its place and tag.
 fn item_shape(tag: i64) -> (usize, Vec<(usize, i64)>) {
     match tag {
         2 => (1, Vec::new()),
         STRUCT..LIST => SHAPES.with_borrow(|shapes| {
             let fields = &shapes[(tag - STRUCT) as usize].1;
-            let lists = fields.iter().enumerate().filter(|(_, (_, tag))| *tag >= LIST);
-            (8 * fields.len(), lists.map(|(i, (_, tag))| (8 * i, *tag)).collect())
+            let inside = fields.iter().enumerate().filter(|(_, (_, tag))| *tag == TEXT || *tag >= LIST);
+            (8 * fields.len(), inside.map(|(i, (_, tag))| (8 * i, *tag)).collect())
         }),
-        _ if tag >= LIST => (8, vec![(0, tag)]),
+        _ if tag == TEXT || tag >= LIST => (8, vec![(0, tag)]),
         _ => (8, Vec::new()),
     }
 }
@@ -464,14 +555,19 @@ pub extern "C" fn copy_list(mut list: i64, tag: i64, line: i64) -> i64 {
             (*new.0).len = len;
             *place = new.bits();
             for &(offset, tag) in &inside {
-                todo.extend((0..len).map(|i| (new.items::<u8>().add(i * size + offset).cast(), tag)));
+                let places = (0..len).map(|i| new.items::<u8>().add(i * size + offset).cast::<i64>());
+                if tag == TEXT {
+                    places.for_each(|place| _ = share_text(*place));
+                } else {
+                    todo.extend(places.map(|place| (place, tag)));
+                }
             }
         }
     }
     list
 }
 
-/// `[value; count]` for a value with lists in it: every item gets its own. `fill` is the address
+/// `[value; count]` for a value with texts or lists in it: every item gets its own. `fill` is the address
 /// of one item.
 pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
     let count = count(len, line);
@@ -480,7 +576,7 @@ pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
         return List::empty().bits();
     }
     // SAFETY: the list has room for `count` items of `size` bytes. `fill` points at one, and the
-    // tag says where its lists are.
+    // tag says where its texts and lists are.
     unsafe {
         let list = List::empty().resize(count, size, len, line);
         for i in 0..count {
@@ -488,7 +584,7 @@ pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
             std::ptr::copy_nonoverlapping(fill as *const u8, item, size);
             for &(offset, tag) in &inside {
                 let place = item.add(offset).cast::<i64>();
-                *place = copy_list(*place, tag, line);
+                *place = if tag == TEXT { share_text(*place) } else { copy_list(*place, tag, line) };
             }
         }
         (*list.0).len = count;
@@ -496,24 +592,25 @@ pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
     }
 }
 
-/// Frees a list whose items, of `size` bytes each, hold no lists.
+/// Frees a list whose items, of `size` bytes each, hold no texts or lists.
 pub extern "C" fn free_list(list: i64, size: i64) {
     // SAFETY: the list has one owner, which gives it up here.
     unsafe { List::from(list).free(size as usize) }
 }
 
-/// Frees a list and every list inside it, one after another rather than each inside the last,
+/// Frees a list and everything inside it, one list after another rather than each inside the last,
 /// because they can be nested without end.
 pub extern "C" fn free_nested(list: i64, tag: i64) {
     let mut todo = vec![(list, tag)];
     while let Some((list, tag)) = todo.pop() {
         let (size, inside) = item_shape(tag - LIST);
-        // SAFETY: the tag says what the list holds. Each list inside is read once, just before the
+        // SAFETY: the tag says what the list holds. Each value inside is read once, just before the
         // memory it is in goes away.
         unsafe {
             let list = List::from(list);
             for &(offset, tag) in &inside {
-                todo.extend((0..list.len()).map(|i| (*list.items::<u8>().add(i * size + offset).cast::<i64>(), tag)));
+                let values = (0..list.len()).map(|i| *list.items::<u8>().add(i * size + offset).cast::<i64>());
+                if tag == TEXT { values.for_each(|text| free_text(text)) } else { todo.extend(values.map(|list| (list, tag))) }
             }
             list.free(size);
         }

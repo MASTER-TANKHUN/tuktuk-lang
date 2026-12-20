@@ -381,6 +381,8 @@ fn a_list_stays_while_anything_still_needs_it() {
     program("fn f(var b: B) -> [int] { return b.items }\nfn g(var b: B) -> B { b.n += 1; return b }\nvar b = B(items: [1], n: 1)\nvar x = f(var b)\npush(x, 2)\nvar c = g(var b)\npush(c.items, 3)\nprint(\"{b} {x} {c}\")", "B(items: [1], n: 2) [1, 2] B(items: [1, 3], n: 2)");
     // Values that nothing keeps: an item, a field, a length and a loop, also left early.
     program("print(\"{grid()[0][1]} {grid()[0]} {boxed(3).items} {boxed(2).n} {boxed(2).items[1]} {len(make(4))} {len(grid()[0])} {[boxed(1), boxed(2)][1].items}\")\ngrid()\nboxed(2)\nvar g = grid()\npop(g)\nfn find(n: int) -> int { for r in grid() { for x in r { if x == n { return len(r) } } }; return -1 }\nfor r in grid() { for x in make(3) { if x == 3 { break } }; if len(r) == 2 { continue }; print(r) }\nprint(\"{find(2)} {find(3)} {find(9)} {g}\")", "2 [1, 2] [3, 3, 3] 2 2 4 2 [2, 2]\n[3]\n2 1 -1 [[1, 2]]");
+    // A list goes after its last use. A name for part of it is a use, and so is a new value.
+    program("fn f() -> int {\n  let g = grid()\n  let r = g[0]\n  let x = r\n  var s = make(2)\n  print(s)\n  var junk = [9; 4]\n  junk[0] = 8\n  s = [7, 7, 7]\n  for y in x { junk[1] = y }\n  return x[1] + junk[1]\n}\nprint(f())", "[2, 2]\n4");
     // Deeper than any stack.
     program("struct N { kids: [N] }\nfn f(n: int) -> int {\n  var at = N(kids: [])\n  for i in 0..n { at = N(kids: [at]) }\n  var other = at\n  at.kids = []\n  var left = 0\n  while len(other.kids) > 0 { let next = pop(other.kids); other = next; left += 1 }\n  return left\n}\nprint(f(300_000))", "300000");
 }

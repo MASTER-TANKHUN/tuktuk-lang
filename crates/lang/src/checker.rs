@@ -51,6 +51,8 @@ pub enum TStmt {
     Return(Option<TExpr>),
     Break,
     Continue,
+    /// Added by `ownership`: nothing needs what this variable owns any more.
+    Drop(usize),
 }
 
 pub struct TExpr {
@@ -996,7 +998,7 @@ impl TStmt {
             TStmt::ForRange { from, to, step, body, .. } => ([from, to].into_iter().chain(step).collect(), vec![body]),
             TStmt::ForEach { list, body, .. } => (vec![list], vec![body]),
             TStmt::Return(value) => (value.iter().collect(), vec![]),
-            TStmt::Break | TStmt::Continue => (vec![], vec![]),
+            TStmt::Break | TStmt::Continue | TStmt::Drop(_) => (vec![], vec![]),
         }
     }
 }

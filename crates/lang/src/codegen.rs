@@ -717,6 +717,16 @@ impl Generator<'_> {
                 }
                 self.unreachable_from_here();
             }
+            TStmt::Drop(local) => {
+                // A list that a loop uses again in its next round isn't in the block, and stays.
+                let var = self.var(*local);
+                let block = self.owned.last_mut().expect("there is always an open block");
+                if let Some(at) = block.iter().position(|owned| owned.vars[0] == var) {
+                    let Owned { vars, ty, may_be_gone } = block.remove(at);
+                    let values: Vec<Value> = vars.into_iter().map(|var| self.b.use_var(var)).collect();
+                    self.free(&values, &ty, may_be_gone);
+                }
+            }
             TStmt::Break | TStmt::Continue => {
                 let (next, after, outside) = *self.loops.last().expect("the checker requires a loop");
                 self.free_owned(outside);

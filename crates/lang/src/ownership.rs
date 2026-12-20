@@ -39,7 +39,8 @@ pub fn settle(function: &mut TFunction, structs: &[TStruct]) {
     pass.live = pass.returned.clone();
     pass.deciding = false;
     pass.block(&mut function.body);
-    function.moved = pass.moved;
+    function.moved = std::mem::take(&mut pass.moved);
+    pass.drop_early(&mut function.body);
 }
 
 /// A list with `var` can be passed as it is, without a way back to the caller, when the function
@@ -137,6 +138,16 @@ fn uses(expr: &TExpr, used: &mut Locals) {
     });
 }
 
+/// Every variable that a statement reads, changes or defines.
+fn mentions(stmt: &TStmt, used: &mut Locals) {
+    if let TStmt::Let(local, _) | TStmt::Set(local, _) | TStmt::SetField { local, .. } = stmt {
+        used.insert(*local);
+    }
+    let (parts, bodies) = stmt.parts();
+    parts.into_iter().for_each(|part| uses(part, used));
+    bodies.into_iter().flatten().for_each(|stmt| mentions(stmt, used));
+}
+
 /// Every variable that these statements read, and every one they define.
 fn body_uses(body: &[TStmt], used: &mut Locals, defined: &mut Locals) {
     for stmt in body {
@@ -222,6 +233,43 @@ impl Pass<'_> {
         roots.into_iter().for_each(|root| self.change(root));
     }
 
+    /// Ends each list and text after the last statement that uses it, instead of with its block. A
+    /// program that works in steps then needs the memory of one step at a time.
+    fn drop_early(&self, body: &mut Vec<TStmt>) {
+        let mut last = HashMap::new();
+        for (i, stmt) in body.iter_mut().enumerate() {
+            let mut used = Locals::new();
+            mentions(stmt, &mut used);
+            for local in used {
+                self.owners(local, &mut |owner| _ = last.insert(owner, i));
+            }
+            match stmt {
+                TStmt::If(_, then, otherwise) => {
+                    self.drop_early(then);
+                    self.drop_early(otherwise);
+                }
+                TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::ForEach { body, .. } => self.drop_early(body),
+                _ => {}
+            }
+        }
+        let end = body.len();
+        let here = body.iter().filter_map(|stmt| if let TStmt::Let(local, value) = stmt { Some((*local, &value.ty)) } else { None });
+        let owning = here.filter(|(local, ty)| self.owns(ty) && !self.sources.contains_key(local));
+        let mut drops: Vec<(usize, usize)> = owning.map(|(local, _)| (last[&local] + 1, local)).filter(|(at, _)| *at < end).collect();
+        drops.sort_unstable();
+        for (at, local) in drops.into_iter().rev() {
+            body.insert(at, TStmt::Drop(local));
+        }
+    }
+
+    /// `local`, and every variable it looks into.
+    fn owners(&self, local: usize, see: &mut impl FnMut(usize)) {
+        see(local);
+        for &root in self.sources.get(&local).into_iter().flatten() {
+            self.owners(root, see);
+        }
+    }
+
     // ---- statements, last one first
 
     fn block(&mut self, body: &mut [TStmt]) {
@@ -284,6 +332,7 @@ impl Pass<'_> {
             }
             TStmt::Break => self.live = self.loops.last().expect("the checker requires a loop").1.clone(),
             TStmt::Continue => self.live = self.loops.last().expect("the checker requires a loop").0.clone(),
+            TStmt::Drop(_) => unreachable!("only this pass adds them, at the end"),
         }
     }
 

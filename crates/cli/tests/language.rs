@@ -163,9 +163,9 @@ fn if_gives_a_value() {
     prints("let n = 7\nlet size = if n < 5 { \"small\" } else if n < 10 { \"medium\" } else { \"big\" }\nprint(size)\nprint(1 + (if n > 5 { n * 2 } else { 0 }))", "medium\n15");
     prints("fn sign(n: int) -> int {\n  return if n < 0 {\n    -1\n  }\n  else if n == 0 { 0 } else {\n    1\n  }\n}\nprint([sign(-5), sign(0), sign(9)])", "[-1, 0, 1]");
     // Every type works, and only the chosen side runs.
-    prints("fn say(n: int) -> int { print(n); return n }\nlet yes = true\nlet xs = if yes { [1, 2] } else { [0; say(9)] }\npush(xs, if not yes { say(8) } else { say(3) })\nprint(xs)\nprint(if yes { 1.5 } else { 0.5 })\nif if yes { false } else { true } { print(\"no\") }", "3\n[1, 2, 3]\n1.5");
-    // The list that comes out is the same list, not a new one.
-    prints("let kept: [[int]] = []\nfor i in 0..2 {\n  let a = [i; 2]\n  push(kept, if i == 0 { a } else { a })\n}\nprint(kept)", "[[0, 0], [1, 1]]");
+    prints("fn say(n: int) -> int { print(n); return n }\nlet yes = true\nvar xs = if yes { [1, 2] } else { [0; say(9)] }\npush(xs, if not yes { say(8) } else { say(3) })\nprint(xs)\nprint(if yes { 1.5 } else { 0.5 })\nif if yes { false } else { true } { print(\"no\") }", "3\n[1, 2, 3]\n1.5");
+    // A list that comes out belongs to its new place.
+    prints("var kept: [[int]] = []\nfor i in 0..2 {\n  var a = [i; 2]\n  push(kept, if i == 0 { a } else { a })\n  push(a, 5)\n}\nvar a = [1]\nlet b = [2]\nvar c = if len(kept) > 1 { a } else { b }\npush(c, 3)\npush(a, 4)\nprint(\"{kept} {a} {b} {c}\")", "[[0, 0], [1, 1]] [1, 4] [2] [1, 3]");
     fails("let zero = 0\nprint(if zero == 0 {\n  1 / zero\n} else { 2 })", &["divide-by-zero", "app.tuk:3"]);
     // Only the shapes that can't overflow skip the check.
     for value in ["if x >= 0 { x - -5 } else { x }", "if x >= 0 { x + 1 } else { x }", "if x % 2 == 0 { x / 2 } else { 3 * x + 1 }"] {
@@ -173,7 +173,7 @@ fn if_gives_a_value() {
     }
     // A calculation both the condition and a side use runs twice when it could do something,
     // and stops on the line it is on.
-    prints("fn log(l: [int], n: int) -> int { push(l, n); return n }\nlet l: [int] = []\nlet xs = [5, 9]\nprint(if xs[0] + xs[1] >= 7 { xs[0] + xs[1] - 7 } else { xs[0] + xs[1] })\nprint(if log(l, 3) >= 2 { log(l, 3) - 2 } else { log(l, 3) })\nprint(if xs[0] - xs[1] < 0 { xs[0] - xs[1] + 7 } else { xs[0] - xs[1] })\nprint(l)", "7\n1\n3\n[3, 3]");
+    prints("fn log(n: int) -> int { print(n); return n }\nlet xs = [5, 9]\nprint(if xs[0] + xs[1] >= 7 { xs[0] + xs[1] - 7 } else { xs[0] + xs[1] })\nprint(if log(3) >= 2 { log(3) - 2 } else { log(3) })\nprint(if xs[0] - xs[1] < 0 { xs[0] - xs[1] + 7 } else { xs[0] - xs[1] })", "7\n3\n3\n1\n3");
     // Calculations that only look alike stay apart.
     prints("let a = 5\nlet b = 9\nlet xs = [5, 9]\nlet ys = [1, 2]\nlet p = 1\nprint(if a + b >= 7 { a - b - 7 } else { a + b })\nprint(if a + b >= 7 { a + p - 7 } else { a + b })\nprint(if xs[1] >= 7 { ys[1] - 7 } else { xs[1] })\nprint(if xs[1] >= 7 { xs[0] - 7 } else { xs[1] })\nprint(if -a < 0 { -b + 7 } else { -a })", "-11\n-1\n-5\n-2\n-2");
     fails("let big = 9223372036854775807\nprint(1)\nprint(if big + 1 >= 3 { big + 1 - 3 } else { big + 1 })", &["result-too-big", "app.tuk:3"]);
@@ -242,7 +242,7 @@ fn every_range_matches_rust_up_to_the_ends_of_int() {
             }
         }
     }
-    prints(&format!("let v = [0, 0, 0]\n{source}"), expected.trim_end());
+    prints(&format!("var v = [0, 0, 0]\n{source}"), expected.trim_end());
 }
 
 #[test]
@@ -259,37 +259,117 @@ fn functions_take_every_type() {
 
 #[test]
 fn lists_grow_index_and_iterate() {
-    prints("let xs = [10, 20]\npush(xs, 30)\nxs[0] = 11\nxs[1] += 5\nprint(xs)\nprint(len(xs))\nvar sum = 0\nfor x in xs {\n  if x == 25 { continue }\n  sum += x\n}\nprint(sum)", "[11, 25, 30]\n3\n41");
+    prints("var xs = [10, 20]\npush(xs, 30)\nxs[0] = 11\nxs[1] += 5\nprint(xs)\nprint(len(xs))\nvar sum = 0\nfor x in xs {\n  if x == 25 { continue }\n  sum += x\n}\nprint(sum)", "[11, 25, 30]\n3\n41");
 }
 
 #[test]
 fn pop_takes_the_last_item_of_every_type() {
-    prints("let a = [1, 2]\nlet f = [0.5, 1.5]\nlet b = [true, false, true]\nlet t = [\"x\", \"longer than seven\"]\nlet g = [[1], [2, 3]]\nprint(\"{pop(a)} {pop(f)} {pop(b)} {pop(t)} {pop(g)}\")\nprint(\"{a} {f} {b} {t} {g}\")\npop(a)\npush(a, 7)\npush(b, true)\nprint(\"{a} {b}\")", "2 1.5 true longer than seven [2, 3]\n[1] [0.5] [true, false] [\"x\"] [[1]]\n[7] [true, false, true]");
-    // Each part runs from left to right, and an index is checked against the list as it is then.
-    prints("let a = [1, 5, 3, 9]\nprint(pop(a) - pop(a))\na[0] = pop(a)\nprint(a)", "6\n[5]");
-    fails("let a = [0, 1]\nprint(a[pop(a)])", &["index 1", "1 item", "app.tuk:2"]);
-    fails("let a = [0, 1]\na[1] = pop(a)", &["index 1", "app.tuk:2"]);
-    fails("let a = [0, 1]\na[1] += pop(a)", &["index 1", "app.tuk:2"]);
-    fails("let a: [int] = []\nprint(1)\npop(a)", &["pop-empty", "app.tuk:3"]);
+    prints("var a = [1, 2]\nvar f = [0.5, 1.5]\nvar b = [true, false, true]\nvar t = [\"x\", \"longer than seven\"]\nvar g = [[1], [2, 3]]\nprint(\"{pop(a)} {pop(f)} {pop(b)} {pop(t)} {pop(g)}\")\nprint(\"{a} {f} {b} {t} {g}\")\npop(a)\npush(a, 7)\npush(b, true)\nprint(\"{a} {b}\")", "2 1.5 true longer than seven [2, 3]\n[1] [0.5] [true, false] [\"x\"] [[1]]\n[7] [true, false, true]");
+    // Each part runs from left to right, and the value comes before the place it goes to.
+    prints("var a = [1, 5]\nvar b = [3, 9]\nprint(pop(a) - pop(b))\na[0] = pop(b)\nprint(a)", "-4\n[3]");
+    fails("var a = [0, 1]\nlet b = [5]\nprint(b[pop(a)])", &["index 1", "1 item", "app.tuk:3"]);
+    fails("let z = 0\nvar b = [5]\nb[7] = 1 / z", &["divide-by-zero", "app.tuk:3"]);
+    fails("var a: [int] = []\nprint(1)\npop(a)", &["pop-empty", "app.tuk:3"]);
 }
 
 #[test]
-fn a_loop_never_reads_items_that_were_popped() {
-    for (pops, helper) in [("pop(xs)", ""), ("eat(xs)", "fn eat(l: [int]) { pop(l) }\n"), ("far(xs)", "fn far(l: [int]) { eat(l) }\nfn eat(l: [int]) { pop(l) }\n"), ("let ys = xs; pop(ys)", ""), ("for y in [1] { pop(xs) }", "")] {
-        prints(&format!("{helper}let xs = [1, 2, 3, 4, 5]\nfor x in xs {{ print(x); {pops} }}\nprint(xs)"), "1\n2\n3\n[1, 2]");
-        prints(&format!("{helper}let xs = [1, 2, 3, 4]\nfor x in xs {{ {pops}; if x == 1 {{ continue }}; print(x) }}"), "2");
+fn a_list_is_a_value_of_its_own() {
+    // Every way to store a list gives one that others can't reach.
+    prints("var a = [1, 2]\nvar b = a\npush(b, 3)\nvar c = [a, b, a]\nc[0][0] = 9\na[1] = 7\nvar d = c\npush(d[2], 5)\nc[1] = a\na = b\na[0] = 100\nprint(\"{a} {b} {c} {d}\")", "[100, 2, 3] [1, 2, 3] [[9, 2], [1, 7], [1, 2]] [[9, 2], [1, 2, 3], [1, 2, 5]]");
+    prints("struct B { items: [int], more: [[bool]], n: int }\nvar a = B(items: [1], more: [[true]], n: 1)\nvar b = a\npush(b.items, 2)\nb.more[0][0] = false\nvar all = [a, b]\npush(all[0].items, 3)\nlet old = all[1]\nall[1].items = a.items\npush(all[1].more, [])\na.items[0] = 50\nprint(a); print(b); print(all); print(old)",
+        "B(items: [50], more: [[true]], n: 1)\nB(items: [1, 2], more: [[false]], n: 1)\n[B(items: [1, 3], more: [[true]], n: 1), B(items: [1], more: [[false], []], n: 1)]\nB(items: [1, 2], more: [[false]], n: 1)");
+    // Each item of `[value; count]` is its own, at every depth.
+    prints("struct R { to: [int] }\nvar g = [[[0; 2]; 2]; 2]\ng[0][1][0] = 5\nvar r = [R(to: [1]); 3]\npush(r[1].to, 2)\nlet none = [[1]; 0]\nprint(\"{g} {r} {none}\")", "[[[0, 0], [5, 0]], [[0, 0], [0, 0]]] [R(to: [1]), R(to: [1, 2]), R(to: [1])] []");
+    // A function can't reach back into its caller, and a caller not into a function's result.
+    prints("fn keep(a: [int]) -> [int] { return a }\nfn both(a: [[int]], i: int) -> [int] { var row = a[i]; push(row, 0); return row }\nvar x = [1]\nvar y = keep(x)\npush(y, 2)\nlet g = [x, y]\nvar z = both(g, 1)\nz[0] = 8\nprint(\"{x} {y} {g} {z}\")", "[1] [1, 2] [[1], [1, 2]] [8, 2, 0]");
+}
+
+#[test]
+fn a_name_for_part_of_a_list_keeps_what_it_saw() {
+    // The compiler may look straight into the other list, but only while that can't be noticed.
+    for (change, expected) in [
+        ("", "[2, 3] [[1], [2, 3]]"),
+        ("push(g[1], 4)", "[2, 3] [[1], [2, 3, 4]]"),
+        ("g[1] = [7]", "[2, 3] [[1], [7]]"),
+        ("g = [[0]]", "[2, 3] [[0]]"),
+        ("swap(g, 0, 1)", "[2, 3] [[2, 3], [1]]"),
+        ("pop(g)", "[2, 3] [[1]]"),
+        ("grow(var g)", "[2, 3] [[1], [2, 3, 9], []]"),
+        ("grow(var g[1])", "[2, 3] [[1], [2, 3, 9]]"),
+        ("if len(g) > 1 { g[1][0] = 6 }", "[2, 3] [[1], [6, 3]]"),
+        ("for i in 0..2 { g[1][i] = row[1 - i] }", "[2, 3] [[1], [3, 2]]"),
+    ] {
+        let grow = if change == "grow(var g)" { "fn grow(var g: [[int]]) { push(g[1], 9); push(g, []) }" } else { "fn grow(var r: [int]) { push(r, 9) }" };
+        prints(&format!("{grow}\nvar g = [[1], [2, 3]]\nlet row = g[1]\n{change}\nprint(\"{{row}} {{g}}\")"), expected);
+        // The same through a second name, in a loop and in a struct.
+        prints(&format!("{grow}\nvar g = [[1], [2, 3]]\nlet first = g\nlet row = first[1]\nfor k in 0..1 {{ {change} }}\nprint(\"{{row}} {{g}}\")"), expected);
     }
-    // An inner loop that pops another list, and items that are put back.
-    prints("let xs = [1, 2, 3]\nfor x in xs { for y in [7] { let z = [y]; pop(z) }; pop(xs); push(xs, x * 10); push(xs, 0) }\nprint(xs)", "[1, 2, 10, 20, 100, 0]");
-    // A buffer that a loop uses again is whole each time round.
-    prints("for i in 1..3 {\n  let xs = [i; 3]\n  for x in xs { print(x); pop(xs) }\n  print(len(xs))\n}", "1\n1\n1\n2\n2\n1");
+    // A name that is needed again in the next round.
+    prints("var a = [1]\nvar last = a\nfor i in 0..3 {\n  let before = last\n  push(last, i)\n  a = last\n  print(\"{before} {a}\")\n}\nprint(a)", "[1] [1, 0]\n[1, 0] [1, 0, 1]\n[1, 0, 1] [1, 0, 1, 2]\n[1, 0, 1, 2]");
+    prints("var a = [1]\nvar b = [2]\nvar n = 0\nwhile n < 3 {\n  n += 1\n  let old = a\n  a = b\n  a[0] += 10\n  if n == 2 { continue }\n  b = old\n  if n == 3 { break }\n}\nprint(\"{a} {b}\")", "[11] [11]");
+}
+
+#[test]
+fn a_var_parameter_is_the_callers_value() {
+    prints("struct P { x: int, on: bool, items: [int] }\nfn all(var i: int, var f: float, var b: bool, var t: text, var l: [int], var p: P) {\n  i += 1; f *= 2.0; b = not b; t = t + \"!\"; l = [i]; push(l, 5); p.x = i; p.on = true; push(p.items, i)\n}\nvar i = 1; var f = 1.5; var b = true; var t = \"longer than seven\"; var l = [0]; var p = P(x: 0, on: false, items: [])\nall(var i, var f, var b, var t, var l, var p)\nprint(\"{i} {f} {b} {t} {l} {p}\")\nvar is = [1, 2]; var fs = [1.5]; var bs = [true, true, true]; var ts = [\"a\"]; var ls = [[1], [2]]; var ps = [p, p]\nall(var is[1], var fs[0], var bs[1], var ts[0], var ls[0], var ps[1])\nprint(\"{is} {fs} {bs} {ts} {ls} {ps}\")\nvar qs = ps; var rs = ps\nall(var ps[0].x, var fs[0], var qs[0].on, var ts[0], var rs[0].items, var p)\nprint(\"{ps[0]} {qs[0]} {rs[0]}\")",
+        "2 3.0 false longer than seven! [2, 5] P(x: 2, on: true, items: [2])\n[1, 3] [3.0] [true, false, true] [\"a!\"] [[3, 5], [2]] [P(x: 2, on: true, items: [2]), P(x: 3, on: true, items: [2, 3])]\nP(x: 3, on: true, items: [2]) P(x: 2, on: false, items: [2]) P(x: 2, on: true, items: [3, 5])");
+    // Through several functions, and from every way out of one.
+    prints("fn down(var n: int, var log: [int]) -> int {\n  if n == 0 { return 7 }\n  n -= 1\n  push(log, n)\n  let r = down(var n, var log)\n  n += 10\n  return r\n}\nfn early(var n: int) { n = 1; if n == 1 { return }; n = 2 }\nfn late(var n: int) { n = 3 }\nvar n = 3\nvar log: [int] = []\nlet r = down(var n, var log)\nprint(\"{r} {n} {log}\")\nearly(var n); print(n)\nlate(var n); print(n)", "7 30 [2, 1, 0]\n1\n3");
+    // A parameter without `var` stays what it was, and a copy of it can change.
+    prints("fn f(l: [int]) -> int { var m = l; push(m, 1); return len(m) + len(l) }\nlet a = [1]\nprint(f(a) + len(a))", "4");
+    fails("fn f(var xs: [int]) { let n = xs[3] }\nvar a = [1]\nf(var a)", &["index 3", "app.tuk:1"]);
+    fails("fn f(var n: int) { n = 1 }\nvar a = [1]\nf(var a[1])", &["index 1", "app.tuk:3"]);
+}
+
+#[test]
+fn changing_what_belongs_to_someone_else() {
+    for (line, parts) in [
+        ("push(fixed, 1)", ["cannot-change", "var fixed"]),
+        ("pop(fixed)", ["cannot-change", "var fixed"]),
+        ("swap(fixed, 0, 1)", ["cannot-change", "var fixed"]),
+        ("fixed[0] = 1", ["cannot-change", "var fixed"]),
+        ("fixed = [1]", ["cannot-change", "var fixed"]),
+        ("add(var fixed)", ["cannot-change", "var fixed"]),
+        ("add(free)", ["var-argument", "write `var` before it"]),
+        ("see(var free)", ["var-argument", "leave `var` out, or write `var l: [int]`"]),
+        ("push(var free, 1)", ["var-argument", "leave `var` out"]),
+        ("print([1, var count])", ["var-argument", "leave `var` out"]),
+        ("print([var free])", ["syntax", "found `var`"]),
+        ("add(var [1])", ["bad-target", "has no name"]),
+        ("add(var copy(free))", ["bad-target", "store it with `var` first"]),
+        ("push(copy(free), 1)", ["bad-target", "the change would be lost"]),
+        ("copy(free)[0] = 1", ["bad-target", "has no name"]),
+        ("half(var count)", ["type-mismatch", "needs exactly float"]),
+        ("add(free, 1)", ["wrong-argument-count", "fn add(var l: [int])"]),
+        ("for x in [[1]] { push(x, 1) }", ["cannot-change", "var other = x"]),
+        ("add(var free", ["syntax", "expected `)`"]),
+    ] {
+        fails(&format!("fn add(var l: [int]) {{ push(l, 1) }}\nfn see(l: [int]) {{ }}\nfn copy(l: [int]) -> [int] {{ return l }}\nfn half(var f: float) {{ }}\nlet fixed = [1, 2]\nvar free = [1]\nvar count = 1\n{line}"), &parts);
+    }
+    fails("fn f(l: [int]) { push(l, 1) }", &["cannot-change", "write `var l` in the parameters", "var other = l"]);
+    fails("const n = 1\nfn f(var a: int) { }\nf(var n)", &["cannot-change", "is a const"]);
+}
+
+#[test]
+fn a_list_cannot_change_while_a_loop_goes_through_it() {
+    for change in ["pop(xs)", "push(xs, 1)", "xs[0] = 1", "xs = [1]", "swap(xs, 0, 1)", "eat(var xs)", "for y in [1] { pop(xs) }", "if x == 1 { xs[0] += 1 }"] {
+        fails(&format!("fn eat(var l: [int]) {{ pop(l) }}\nvar xs = [1, 2]\nfor x in xs {{ {change} }}"), &["changed-in-loop", "app.tuk:3"]);
+    }
+    // Going through one part keeps the whole still.
+    fails("var g = [[1], [2]]\nfor x in g[0] { g[1] = [x] }", &["changed-in-loop", "`g`"]);
+    fails("struct B { items: [int], n: int }\nvar b = B(items: [1], n: 0)\nfor x in b.items { b.n += x }", &["changed-in-loop"]);
+    fails("var a = [1]\nvar b = [2]\nfor x in (if len(a) > 0 { a } else { b }) { push(b, x) }", &["changed-in-loop", "`b`"]);
+    // Afterwards, in an inner loop over another list, and through the indexes it can change.
+    prints("var xs = [1, 2]\nfor x in xs { var ys = [x]; for y in [x] { push(ys, y) }; print(ys) }\npush(xs, 3)\nfor i in 0..len(xs) { push(xs, xs[i] * 10) }\nlet old = xs\nfor x in old { if x > 9 { pop(xs) } }\nprint(xs)", "[1, 1]\n[2, 2]\n[1, 2, 3]");
+    // A list that only the loop knows, and one that shrinks between two loops.
+    prints("fn make(n: int) -> [int] { return [n; n] }\nfor x in make(3) { print(x) }\nvar xs = [1, 2, 3]\nwhile len(xs) > 0 { for x in xs { print(x) }; pop(xs) }", "3\n3\n3\n1\n2\n3\n1\n2\n1");
 }
 
 #[test]
 fn swap_exchanges_two_items() {
-    prints("let a = [1, 2, 3]\nswap(a, 0, 2)\nswap(a, 1, 1)\nlet b = [true, false]\nswap(b, 0, 1)\nlet g = [[1], [2, 3]]\nswap(g, 1, 0)\nlet t = [\"x\", \"longer than seven\"]\nswap(t, 0, 1)\nprint(\"{a} {b} {g} {t}\")", "[3, 2, 1] [false, true] [[2, 3], [1]] [\"longer than seven\", \"x\"]");
-    fails("let a = [1, 2]\nswap(a, 0, 2)", &["index 2", "app.tuk:2"]);
-    fails("let a = [1, 2]\nswap(a, -1, 0)", &["index -1", "app.tuk:2"]);
+    prints("var a = [1, 2, 3]\nswap(a, 0, 2)\nswap(a, 1, 1)\nvar b = [true, false]\nswap(b, 0, 1)\nvar g = [[1], [2, 3]]\nswap(g, 1, 0)\nvar t = [\"x\", \"longer than seven\"]\nswap(t, 0, 1)\nprint(\"{a} {b} {g} {t}\")", "[3, 2, 1] [false, true] [[2, 3], [1]] [\"longer than seven\", \"x\"]");
+    fails("var a = [1, 2]\nswap(a, 0, 2)", &["index 2", "app.tuk:2"]);
+    fails("var a = [1, 2]\nswap(a, -1, 0)", &["index -1", "app.tuk:2"]);
     fails("var a = 1\nvar b = 2\nswap(a, b)", &["wrong-argument-count", "swap(list, index, index)"]);
     fails("swap(1, 2, 3)", &["not-a-list"]);
     fails("swap([1], 0, 0.5)", &["type-mismatch"]);
@@ -299,8 +379,8 @@ fn swap_exchanges_two_items() {
 fn structs_hold_named_fields_and_are_copied() {
     let road = "struct Road { to: int, cost: float, open: bool, name: text }\n";
     // Fields in any order, run in the order written. A struct passed or stored is a copy.
-    prints(&format!("{road}fn log(l: [int], n: int) -> int {{ push(l, n); return n }}\nlet l: [int] = []\nvar a = Road(name: \"long name here\", cost: 1, to: log(l, 2), open: log(l, 1) == 1)\nlet b = a\na.cost += 0.5\na.to = 9\nprint(a)\nprint(b)\nprint(\"{{l}} {{b.name}} {{a.cost * 2}}\")"),
-        "Road(to: 9, cost: 1.5, open: true, name: \"long name here\")\nRoad(to: 2, cost: 1.0, open: true, name: \"long name here\")\n[2, 1] long name here 3.0");
+    prints(&format!("{road}fn log(n: int) -> int {{ print(n); return n }}\nvar a = Road(name: \"long name here\", cost: 1, to: log(2), open: log(1) == 1)\nlet b = a\na.cost += 0.5\na.to = 9\nprint(a)\nprint(b)\nprint(\"{{b.name}} {{a.cost * 2}}\")"),
+        "2\n1\nRoad(to: 9, cost: 1.5, open: true, name: \"long name here\")\nRoad(to: 2, cost: 1.0, open: true, name: \"long name here\")\nlong name here 3.0");
     // A function can take and give back structs, also recursively, and a type can be used above its struct.
     prints("fn far(v: V, n: int) -> V {\n  if n == 0 { return v }\n  return far(V(x: v.x + 1, y: v.y, z: v.z * 2), n - 1)\n}\nstruct V { x: int, y: int, z: int }\nfn change(v: V) -> int { var w = v; w.x = 100; return w.x }\nlet v = V(x: 0, y: 5, z: 1)\nprint(far(v, 10))\nprint(change(v))\nprint(v.x)\nprint(far(v, 3).z)", "V(x: 10, y: 5, z: 1024)\n100\n0\n8");
     prints("struct P { x: int }\nlet a = P(x: 1)\nlet b = P(x: 2)\nvar p = if a.x > b.x { a } else { b }\nprint(p)\np = if true { P(x: 7) } else { a }\nprint(\"{p} {a} {b}\")", "P(x: 2)\nP(x: 7) P(x: 1) P(x: 2)");
@@ -309,16 +389,16 @@ fn structs_hold_named_fields_and_are_copied() {
 #[test]
 fn lists_of_structs() {
     let v = "struct V { x: int, y: int, z: int }\nstruct F { on: bool }\n";
-    prints(&format!("{v}let vs: [V] = []\nfor i in 0..1000 {{ push(vs, V(x: i, y: -i, z: 2 * i)) }}\nvar sum = 0\nfor w in vs {{ sum += w.x + w.y + w.z }}\nvs[3].y += 10\nlet kept = vs[3]\nvs[3].y = 0\nswap(vs, 0, 999)\nprint(\"{{sum}} {{len(vs)}} {{kept}} {{vs[3]}} {{pop(vs)}} {{vs[0]}} {{len(vs)}}\")"),
-        "999000 1000 V(x: 3, y: 7, z: 6) V(x: 3, y: 0, z: 6) V(x: 0, y: 0, z: 0) V(x: 999, y: -999, z: 1998) 999");
-    prints(&format!("{v}let fs = [F(on: true), F(on: false)]\nfs[1].on = not fs[1].on\nlet many = [V(x: 1, y: 2, z: 3); 3]\nmany[1].x = 9\nlet rows: [[V]] = []\npush(rows, many)\nprint(\"{{fs}} {{many}} {{rows[0][1].x}}\")"),
+    prints(&format!("{v}var vs: [V] = []\nfor i in 0..1000 {{ push(vs, V(x: i, y: -i, z: 2 * i)) }}\nvar sum = 0\nfor w in vs {{ sum += w.x + w.y + w.z }}\nvs[3].y += 10\nlet kept = vs[3]\nvs[3].y = 0\nswap(vs, 0, 999)\nprint(\"{{sum}} {{len(vs)}} {{kept}} {{vs[3]}}\")\nprint(pop(vs))\nprint(\"{{vs[0]}} {{len(vs)}}\")"),
+        "999000 1000 V(x: 3, y: 7, z: 6) V(x: 3, y: 0, z: 6)\nV(x: 0, y: 0, z: 0)\nV(x: 999, y: -999, z: 1998) 999");
+    prints(&format!("{v}var fs = [F(on: true), F(on: false)]\nfs[1].on = not fs[1].on\nvar many = [V(x: 1, y: 2, z: 3); 3]\nmany[1].x = 9\nvar rows: [[V]] = []\npush(rows, many)\nprint(\"{{fs}} {{many}} {{rows[0][1].x}}\")"),
         "[F(on: true), F(on: true)] [V(x: 1, y: 2, z: 3), V(x: 9, y: 2, z: 3), V(x: 1, y: 2, z: 3)] 9");
-    prints("struct Place { name: text, near: [Place] }\nlet home = Place(name: \"home\", near: [Place(name: \"shop\", near: [])])\npush(home.near, Place(name: \"park\", near: []))\nprint(home)", "Place(name: \"home\", near: [Place(name: \"shop\", near: []), Place(name: \"park\", near: [])])");
+    prints("struct Place { name: text, near: [Place] }\nvar home = Place(name: \"home\", near: [Place(name: \"shop\", near: [])])\npush(home.near, Place(name: \"park\", near: []))\nprint(home)", "Place(name: \"home\", near: [Place(name: \"shop\", near: []), Place(name: \"park\", near: [])])");
     // One field straight from an item, and a bool kept as a whole word in memory that held -1 before.
-    prints(&format!("{v}let vs = [V(x: 1, y: 2, z: 3), V(x: 4, y: 5, z: 6)]\nprint(vs[1].z - vs[0].y)\nlet junk: [int] = []\nfor i in 0..100000 {{ push(junk, -1) }}\nlet fs: [F] = []\nfor i in 0..20000 {{ push(fs, F(on: false)) }}\nprint(len(str(fs)))"), "4\n280000");
-    fails(&format!("{v}let vs = [V(x: 1, y: 2, z: 3)]\nprint(1)\nvs[1].x = 5"), &["index 1", "app.tuk:5"]);
+    prints(&format!("{v}let vs = [V(x: 1, y: 2, z: 3), V(x: 4, y: 5, z: 6)]\nprint(vs[1].z - vs[0].y)\nvar junk: [int] = []\nfor i in 0..100000 {{ push(junk, -1) }}\nvar fs: [F] = []\nfor i in 0..20000 {{ push(fs, F(on: false)) }}\nprint(len(str(fs)))"), "4\n280000");
+    fails(&format!("{v}var vs = [V(x: 1, y: 2, z: 3)]\nprint(1)\nvs[1].x = 5"), &["index 1", "app.tuk:5"]);
     fails(&format!("{v}let vs: [V] = []\nprint(vs[0].z)"), &["index 0", "app.tuk:4"]);
-    fails(&format!("{v}let vs: [V] = []\nlet w = pop(vs)"), &["pop-empty", "app.tuk:4"]);
+    fails(&format!("{v}var vs: [V] = []\nlet w = pop(vs)"), &["pop-empty", "app.tuk:4"]);
 }
 
 #[test]
@@ -330,7 +410,7 @@ fn structs_that_are_written_wrong() {
     fails(&format!("{p}let a = P(1, 2)"), &["missing-field", "no field name", "app.tuk:2:11"]);
     fails(&format!("{p}let a = P(x: 1, y: 2, x: 3)"), &["already-defined", "given twice"]);
     fails(&format!("{p}let a = P(x: 1, y: 2)\na.x = 3"), &["cannot-change", "var a"]);
-    fails(&format!("{p}fn f(a: P) {{ a.x = 3 }}"), &["cannot-change", "var other = a"]);
+    fails(&format!("{p}fn f(a: P) {{ a.x = 3 }}"), &["cannot-change", "var other = a", "`var a` in the parameters"]);
     fails(&format!("{p}let a = P(x: 1, y: 2)\nprint(a == a)"), &["wrong-operator", "a.cost == b.cost"]);
     fails(&format!("{p}var a = P(x: 1, y: 2)\na.x = 1.5"), &["type-mismatch"]);
     fails(&format!("{p}let xs = [P(x: 1, y: 2)]\nprint(xs.x)"), &["unknown-field", "pick an item first"]);
@@ -364,7 +444,7 @@ fn min_max_and_abs() {
 
 #[test]
 fn lists_hold_every_type() {
-    prints("let b = [true, false]\nb[1] = true\nprint(b)\nprint([1.5, 2])\nprint([\"a\", \"b\"])\nlet grid = [[1, 2], [3]]\npush(grid[1], 4)\nprint(grid)\nlet empty: [int] = []\nprint(empty)\nprint([0; 3])", "[true, true]\n[1.5, 2.0]\n[\"a\", \"b\"]\n[[1, 2], [3, 4]]\n[]\n[0, 0, 0]");
+    prints("var b = [true, false]\nb[1] = true\nprint(b)\nprint([1.5, 2])\nprint([\"a\", \"b\"])\nvar grid = [[1, 2], [3]]\npush(grid[1], 4)\nprint(grid)\nlet empty: [int] = []\nprint(empty)\nprint([0; 3])", "[true, true]\n[1.5, 2.0]\n[\"a\", \"b\"]\n[[1, 2], [3, 4]]\n[]\n[0, 0, 0]");
 }
 
 #[test]
@@ -379,16 +459,16 @@ fn a_function_without_a_value_can_return_early() {
 
 #[test]
 fn compound_assignment_evaluates_the_index_once() {
-    prints("let xs = [0, 0]\nlet calls = [0]\nfn next(c: [int]) -> int { c[0] += 1; return c[0] - 1 }\nxs[next(calls)] += 7\nprint(xs)\nprint(calls)", "[7, 0]\n[1]");
+    prints("var xs = [0, 0]\nvar calls = 0\nfn next(var c: int) -> int { c += 1; return c - 1 }\nxs[next(var calls)] += 7\nprint(xs)\nprint(calls)", "[7, 0]\n1");
 }
 
 #[test]
 fn many_lists_grow_side_by_side() {
     // Lists of every kind pass through many sizes while their neighbours do the same.
     let source = r#"struct Pair { a: int, b: bool }
-let ints: [[int]] = []
-let bools: [[bool]] = []
-let pairs: [[Pair]] = []
+var ints: [[int]] = []
+var bools: [[bool]] = []
+var pairs: [[Pair]] = []
 for i in 0..300 {
   push(ints, [])
   push(bools, [i % 2 == 0; i % 9])
@@ -419,8 +499,15 @@ print(none)"#;
 }
 
 #[test]
-fn a_value_that_grows_the_list_does_not_break_the_write() {
-    prints("let xs = [1]\nfn grow(l: [int]) -> int { for i in 0..1000 { push(l, i) }; return 5 }\nxs[0] = grow(xs)\nprint(xs[0])\nprint(len(xs))", "5\n1001");
+fn a_statement_changes_a_value_or_uses_it() {
+    let start = "fn grow(var l: [int]) -> int { push(l, 1); return 0 }\nfn both(var a: [int], var b: [int]) { }\nvar xs = [5]\nvar n = 1\n";
+    for both in ["xs[0] = grow(var xs)", "xs[grow(var xs)] = 1", "xs[0] += grow(var xs)", "push(xs, grow(var xs))", "both(var xs, var xs)", "print(len(xs) + pop(xs))", "print(pop(xs) - pop(xs))", "print(\"{pop(xs)} {xs}\")", "swap(xs, 0, pop(xs))", "n = len(xs) + pop(xs)", "xs = [pop(xs)]", "if len(xs) > 0 and pop(xs) > 1 { }", "while len(xs) > pop(xs) { }", "for i in 0..len(xs) step pop(xs) { }", "for x in [grow(var xs), len(xs)] { }"] {
+        fails(&format!("{start}{both}"), &["change-and-use", "`xs`", "app.tuk:5"]);
+    }
+    fails("fn f() -> int { var a = [1, 2]; return pop(a) + a[0] }", &["change-and-use"]);
+    fails("fn f(var n: int) -> int { n += 1; return n }\nvar n = 1\nn = f(var n)", &["change-and-use"]);
+    // The index that says which part changes is worked out first, and other values may change too.
+    prints(&format!("{start}var g = [[1, 2], [3, 4]]\nprint(pop(g[len(g) - 1]) + pop(xs))\ngrow(var g[len(g) - 2])\npush(xs, len(xs))\npush(xs, xs[0] + 7)\nprint(\"{{g}} {{xs}}\")"), "9\n[[1, 2, 1], [3]] [0, 7]");
 }
 
 // ---- programs that stop with an error
@@ -430,7 +517,7 @@ fn runtime_errors_name_the_problem_and_the_line() {
     fails("let a = 1\nlet b = 0\nprint(a / b)", &["divide by zero", "app.tuk:3"]);
     fails("let b = 0\nprint(5 % b)", &["divide by zero", "app.tuk:2"]);
     fails("let xs = [1, 2, 3]\nprint(xs[3])", &["index 3", "3 items", "app.tuk:2"]);
-    fails("let xs = [1]\nxs[-1] = 2", &["index -1", "app.tuk:2"]);
+    fails("var xs = [1]\nxs[-1] = 2", &["index -1", "app.tuk:2"]);
     fails("let n = -1\nprint([0; n])", &["-1", "app.tuk:2"]);
     fails("print(int(1.0e300))", &["too big for an int", "app.tuk:1"]);
 }
@@ -487,7 +574,6 @@ fn more_type_mistakes() {
     fails("let x = print(1)", &["doesn't return a value"]);
     fails("let xs = []", &["[int]"]);
     fails("let xs = [1, \"a\"]", &["int", "text"]);
-    fails("let g = [[0; 2]; 2]", &["same list"]);
     fails("break", &["loop"]);
     fails("let a = 1\nlet a = 2", &["already"]);
     fails("fn print() { }", &["already"]);

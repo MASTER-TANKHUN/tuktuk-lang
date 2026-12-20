@@ -1,5 +1,5 @@
 let n = 50_000_000
-let prime = [true; n + 1]
+var prime = [true; n + 1]
 var i = 2
 while i * i <= n {
   if prime[i] {

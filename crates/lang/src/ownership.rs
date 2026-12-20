@@ -1,0 +1,384 @@
+//! Every list belongs to one variable, field or item, so two names never share one. This pass
+//! decides how a list gets into a new place. It walks each function backwards, so that at every
+//! point it knows which variables are still needed:
+//!
+//! - a variable that nothing needs afterwards hands its list over (`TKind::Move`);
+//! - `let row = grid[0]` only looks at the list while `grid` stays the same (`borrowed`);
+//! - anything else gets a copy (`TKind::Copy`).
+
+use crate::ast::Type;
+use crate::checker::{Builtin, TExpr, TFunction, TKind, TStmt, TStruct};
+use std::collections::{HashMap, HashSet};
+
+/// Whether a value of this type owns memory that a plain copy of its words would share.
+pub fn owns(ty: &Type, structs: &[TStruct]) -> bool {
+    match ty {
+        Type::List(_) => true,
+        Type::Struct(name) => {
+            let def = structs.iter().find(|s| s.name == *name).expect("the checker knows every struct");
+            def.fields.iter().any(|(_, ty)| matches!(ty, Type::List(_)))
+        }
+        _ => false,
+    }
+}
+
+pub fn settle(function: &mut TFunction, structs: &[TStruct]) {
+    let mut pass = Pass { structs, locals: &function.locals, ..Pass::new() };
+    for (local, can_change) in function.var_params.iter().enumerate() {
+        // A list behind `var` is the caller's, and so is every plain parameter.
+        if !can_change || matches!(function.locals[local], Type::List(_)) {
+            pass.lent.insert(local);
+        } else {
+            pass.returned.insert(local);
+        }
+    }
+    pass.live = pass.returned.clone();
+    find_sources(&function.body, &mut pass);
+    pass.block(&mut function.body);
+    // The candidates that nothing spoiled become borrowed. The rest are variables like any other,
+    // and now that this is known, every list can find its way.
+    let spoiled = std::mem::take(&mut pass.spoiled);
+    function.borrowed = pass.candidates.difference(&spoiled).copied().collect();
+    pass.sources.retain(|local, _| pass.lent.contains(local) || !spoiled.contains(local));
+    pass.live = pass.returned.clone();
+    pass.deciding = false;
+    pass.block(&mut function.body);
+}
+
+/// Finds each variable that could borrow, with the variables it would borrow from.
+fn find_sources(body: &[TStmt], pass: &mut Pass) {
+    for stmt in body {
+        match stmt {
+            TStmt::Let(local, value) if pass.owns(&value.ty) && is_place(value) => {
+                let mut roots = Vec::new();
+                value.roots(&mut roots);
+                pass.sources.insert(*local, roots);
+                pass.candidates.insert(*local);
+            }
+            TStmt::ForEach { local, list, body } => {
+                let mut roots = Vec::new();
+                list.roots(&mut roots);
+                pass.sources.insert(*local, roots);
+                pass.lent.insert(*local);
+                find_sources(body, pass);
+            }
+            TStmt::If(_, then, otherwise) => {
+                find_sources(then, pass);
+                find_sources(otherwise, pass);
+            }
+            TStmt::While(_, body) | TStmt::ForRange { body, .. } => find_sources(body, pass),
+            _ => {}
+        }
+    }
+}
+
+/// Reading this gives a list that stays where it is, instead of a new one.
+fn is_place(expr: &TExpr) -> bool {
+    match &expr.kind {
+        TKind::Local(_) => true,
+        TKind::Index(base, _) | TKind::Field(base, _) => is_place(base),
+        TKind::If(_, then, otherwise) => is_place(then) && is_place(otherwise),
+        _ => false,
+    }
+}
+
+type Locals = HashSet<usize>;
+
+/// Every variable that a value reads.
+fn uses(expr: &TExpr, used: &mut Locals) {
+    match &expr.kind {
+        TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) => {}
+        TKind::Local(local) => _ = used.insert(*local),
+        TKind::Negate(a) | TKind::Not(a) | TKind::Field(a, _) | TKind::Var(a) | TKind::Copy(a) | TKind::Move(a) => uses(a, used),
+        TKind::Binary(_, a, b) | TKind::Index(a, b) | TKind::Repeat(a, b) => [a, b].into_iter().for_each(|part| uses(part, used)),
+        TKind::Call(_, values) | TKind::Builtin(_, values) | TKind::List(values) => values.iter().for_each(|value| uses(value, used)),
+        TKind::Construct(values) => values.iter().for_each(|(_, value)| uses(value, used)),
+        TKind::If(a, b, c) => [a, b, c].into_iter().for_each(|part| uses(part, used)),
+    }
+}
+
+/// Every variable that these statements read, and every one they define.
+fn body_uses(body: &[TStmt], used: &mut Locals, defined: &mut Locals) {
+    for stmt in body {
+        match stmt {
+            TStmt::Let(local, value) => {
+                defined.insert(*local);
+                uses(value, used);
+            }
+            TStmt::Set(_, value) | TStmt::Expr(value) | TStmt::Return(Some(value)) => uses(value, used),
+            TStmt::SetField { local, value, .. } => {
+                used.insert(*local);
+                uses(value, used);
+            }
+            TStmt::SetItem { list, index, value, .. } => [list, index, value].into_iter().for_each(|part| uses(part, used)),
+            TStmt::If(condition, then, otherwise) => {
+                uses(condition, used);
+                body_uses(then, used, defined);
+                body_uses(otherwise, used, defined);
+            }
+            TStmt::While(condition, body) => {
+                uses(condition, used);
+                body_uses(body, used, defined);
+            }
+            TStmt::ForRange { from, to, step, body, .. } => {
+                [from, to].into_iter().chain(step).for_each(|part| uses(part, used));
+                body_uses(body, used, defined);
+            }
+            TStmt::ForEach { local, list, body } => {
+                defined.insert(*local);
+                uses(list, used);
+                body_uses(body, used, defined);
+            }
+            TStmt::Return(None) | TStmt::Break | TStmt::Continue => {}
+        }
+    }
+}
+
+struct Pass<'a> {
+    structs: &'a [TStruct],
+    locals: &'a [Type],
+    /// The first walk only finds which candidates can't borrow. The second changes the tree.
+    deciding: bool,
+    /// Variables that never own their list.
+    lent: Locals,
+    /// Parameters whose last value goes back to the caller.
+    returned: Locals,
+    candidates: Locals,
+    spoiled: Locals,
+    /// What each borrowing variable looks into.
+    sources: HashMap<usize, Vec<usize>>,
+    /// Needed after the current point.
+    live: Locals,
+    /// What is needed after `continue` and after `break`, innermost loop last.
+    loops: Vec<(Locals, Locals)>,
+}
+
+impl Pass<'_> {
+    fn new() -> Self {
+        Pass {
+            structs: &[],
+            locals: &[],
+            deciding: true,
+            lent: Locals::new(),
+            returned: Locals::new(),
+            candidates: Locals::new(),
+            spoiled: Locals::new(),
+            sources: HashMap::new(),
+            live: Locals::new(),
+            loops: Vec::new(),
+        }
+    }
+
+    fn owns(&self, ty: &Type) -> bool {
+        owns(ty, self.structs)
+    }
+
+    /// Whether `local` is `root`, or looks into it, possibly through other variables.
+    fn reaches(&self, local: usize, root: usize) -> bool {
+        local == root || self.sources.get(&local).is_some_and(|from| from.iter().any(|&next| self.reaches(next, root)))
+    }
+
+    fn is_needed(&self, root: usize) -> bool {
+        self.live.iter().any(|&local| self.reaches(local, root))
+    }
+
+    /// Holds on to whatever this value is read from.
+    fn hold(&mut self, expr: &TExpr) {
+        let mut roots = Vec::new();
+        expr.roots(&mut roots);
+        self.live.extend(roots.into_iter().filter(|&local| owns(&self.locals[local], self.structs)));
+    }
+
+    /// `root` changes here. Anything needed later that looks into it has to keep its own copy,
+    /// and a variable that changes itself can't be borrowing.
+    fn change(&mut self, root: usize) {
+        let looking: Vec<usize> = self.live.iter().copied().filter(|&l| l != root && self.reaches(l, root)).collect();
+        self.spoiled.extend(looking);
+        self.spoiled.insert(root);
+    }
+
+    fn change_place(&mut self, place: &TExpr) {
+        let mut roots = Vec::new();
+        place.roots(&mut roots);
+        roots.into_iter().for_each(|root| self.change(root));
+    }
+
+    // ---- statements, last one first
+
+    fn block(&mut self, body: &mut [TStmt]) {
+        body.iter_mut().rev().for_each(|stmt| self.statement(stmt));
+    }
+
+    fn statement(&mut self, stmt: &mut TStmt) {
+        match stmt {
+            TStmt::Let(local, value) => {
+                self.live.remove(local);
+                if self.sources.contains_key(local) { self.look(value) } else { self.take(value) }
+            }
+            TStmt::Set(local, value) => {
+                self.change(*local);
+                self.live.remove(local);
+                self.take(value);
+            }
+            TStmt::SetField { local, value, .. } => {
+                self.change(*local);
+                self.take(value);
+            }
+            TStmt::SetItem { list, index, value, .. } => {
+                self.change_place(list);
+                self.hold(list);
+                self.take(value);
+                self.look(index);
+                self.look(list);
+            }
+            TStmt::Expr(value) => self.look(value),
+            TStmt::If(condition, then, otherwise) => {
+                let after = self.live.clone();
+                self.block(otherwise);
+                let other = std::mem::replace(&mut self.live, after);
+                self.block(then);
+                self.live.extend(other);
+                self.look(condition);
+            }
+            TStmt::While(condition, body) => {
+                let mut used = Locals::new();
+                uses(condition, &mut used);
+                self.round(body, used);
+                self.look(condition);
+            }
+            TStmt::ForRange { from, to, step, body, .. } => {
+                self.round(body, Locals::new());
+                step.iter_mut().for_each(|step| self.look(step));
+                self.look(to);
+                self.look(from);
+            }
+            TStmt::ForEach { local, list, body } => {
+                let mut used = Locals::new();
+                uses(list, &mut used);
+                self.round(body, used);
+                self.live.remove(local);
+                self.look(list);
+            }
+            TStmt::Return(value) => {
+                self.live = self.returned.clone();
+                value.iter_mut().for_each(|value| self.take(value));
+            }
+            TStmt::Break => self.live = self.loops.last().expect("the checker requires a loop").1.clone(),
+            TStmt::Continue => self.live = self.loops.last().expect("the checker requires a loop").0.clone(),
+        }
+    }
+
+    /// A loop body. Whatever it uses is needed again in the next round, except the variables it
+    /// defines itself.
+    fn round(&mut self, body: &mut [TStmt], mut again: Locals) {
+        let after = self.live.clone();
+        let mut defined = Locals::new();
+        body_uses(body, &mut again, &mut defined);
+        again.retain(|&local| !defined.contains(&local) && self.owns(&self.locals[local]));
+        again.extend(&after);
+        self.live = again.clone();
+        self.loops.push((again, after.clone()));
+        self.block(body);
+        self.loops.pop();
+        self.live.extend(after);
+    }
+
+    // ---- values, last part first
+
+    /// This value goes into a place of its own.
+    fn take(&mut self, expr: &mut TExpr) {
+        if !self.owns(&expr.ty) {
+            return self.look(expr);
+        }
+        if let TKind::If(condition, then, otherwise) = &mut expr.kind {
+            let after = self.live.clone();
+            self.take(otherwise);
+            let other = std::mem::replace(&mut self.live, after);
+            self.take(then);
+            self.live.extend(other);
+            return self.look(condition);
+        }
+        if !is_place(expr) {
+            return self.look(expr);
+        }
+        let whole = match &expr.kind {
+            TKind::Local(local) => Some(*local),
+            TKind::Field(base, _) if let TKind::Local(local) = base.kind => Some(local),
+            _ => None,
+        };
+        let owned = |local: usize| !self.lent.contains(&local) && !self.sources.contains_key(&local);
+        let moves = whole.is_some_and(|local| owned(local) && !self.is_needed(local));
+        self.look(expr);
+        self.wrap(expr, if moves { TKind::Move } else { TKind::Copy });
+    }
+
+    fn wrap(&self, expr: &mut TExpr, kind: fn(Box<TExpr>) -> TKind) {
+        if !self.deciding {
+            let inner = std::mem::replace(&mut expr.kind, TKind::Int(0));
+            let inner = TExpr { ty: expr.ty.clone(), kind: inner, line: expr.line };
+            expr.kind = kind(Box::new(inner));
+        }
+    }
+
+    /// This value is only read. Where one part is held while a later part runs, `hold` comes first.
+    fn look(&mut self, expr: &mut TExpr) {
+        match &mut expr.kind {
+            TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) => {}
+            TKind::Local(local) => {
+                if owns(&self.locals[*local], self.structs) {
+                    self.live.insert(*local);
+                }
+            }
+            TKind::Negate(inner) | TKind::Not(inner) | TKind::Var(inner) | TKind::Field(inner, _) => self.look(inner),
+            TKind::Binary(_, left, right) => {
+                self.look(right);
+                self.look(left);
+            }
+            TKind::Index(list, index) => {
+                self.hold(list);
+                self.look(index);
+                self.look(list);
+                // The item would be gone together with a list that nobody keeps.
+                if !is_place(list) && self.owns(&expr.ty) {
+                    self.wrap(expr, TKind::Copy);
+                }
+            }
+            TKind::Call(_, args) => {
+                args.iter().for_each(|arg| self.hold(arg));
+                for arg in args.iter() {
+                    if let TKind::Var(place) = &arg.kind {
+                        self.change_place(place);
+                        self.hold(place);
+                    }
+                }
+                args.iter_mut().rev().for_each(|arg| self.look(arg));
+            }
+            TKind::Builtin(builtin, args) => {
+                if matches!(builtin, Builtin::Push | Builtin::Pop | Builtin::Swap) {
+                    self.change_place(&args[0]);
+                }
+                args.iter().take(1).for_each(|arg| self.hold(arg));
+                for (i, arg) in args.iter_mut().enumerate().rev() {
+                    if *builtin == Builtin::Push && i == 1 { self.take(arg) } else { self.look(arg) }
+                }
+            }
+            TKind::Construct(values) => values.iter_mut().rev().for_each(|(_, value)| self.take(value)),
+            TKind::List(items) => items.iter_mut().rev().for_each(|item| self.take(item)),
+            TKind::Repeat(value, count) => {
+                self.hold(value);
+                self.look(count);
+                self.look(value);
+            }
+            TKind::If(condition, then, otherwise) => {
+                // Both sides stay where they are, or neither does.
+                if owns(&then.ty, self.structs) && !(is_place(then) && is_place(otherwise)) {
+                    return self.take(expr);
+                }
+                self.look(otherwise);
+                self.look(then);
+                self.look(condition);
+            }
+            TKind::Copy(_) | TKind::Move(_) => unreachable!("only this pass adds them, once"),
+        }
+    }
+}

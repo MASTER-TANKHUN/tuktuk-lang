@@ -66,6 +66,7 @@ function call, so the program runs much more slowly than with `run`.
 |---|---|
 | Types | `int` (64 bit), `float`, `bool`, `text`, lists such as `[int]`, and `struct` |
 | Variables | `let` can't change, `var` can. `const` is one value the whole file can use. Names can be in any language |
+| Values | A list or struct has one owner, so changing one never changes another. A function changes its caller's value only when both say `var` |
 | Control | `if`/`else`, `while`, `for i in 0..10`, `for x in list`, `break`, `continue` |
 | Built in | `print` `str` `len` `push` `pop` `swap` `min` `max` `abs` `int` `float` `sqrt` `clock` |
 

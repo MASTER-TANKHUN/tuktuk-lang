@@ -94,12 +94,13 @@ class Gen:
             x = {"li": self.i, "lb": self.b, "lf": self.f}[t](s)
             return f"{pad}if len({(l := r.choice(s[t]))}) < 12 {{ push({l}, {x}) }}\n"
         if k < 0.66 and s["fn"]:
-            return f"{pad}print({r.choice(s['fn'])}({self.i(s, 1)}, {r.choice(s['li'])}))\n"
+            n = self.name("n")
+            return f"{pad}let {n} = {self.i(s, 1)}; print({r.choice(s['fn'])}({n}, var {r.choice(s['li'])}))\n"
         if k < 0.70:
             return f"{pad}print(\"{{{self.i(s, 1)}}} {{{r.choice(s['lb'])}}} {{{r.choice(s['lf'])}}}\")\n"
         if k < 0.73:
             t = r.choice(["li", "lb", "lf"]); a = self.name("a"); s[t].append(a)
-            return f"{pad}let {a} = {r.choice(s[t][:-1])}\n"
+            return f"{pad}var {a} = {r.choice(s[t][:-1])}\n"
         if k < 0.75 and s["loop"]:
             return f"{pad}if {self.b(s, 1)} {{ {r.choice(['break', 'continue'])} }}\n"
         if d == 0:
@@ -122,10 +123,10 @@ class Gen:
         for _ in range(r.randint(0, 3)):
             f = self.name("f")
             s = dict(int=["p"], var=[], li=["xs"], lb=["qb"], lf=["qf"], loop=[], fn=list(fns))
-            rec = f"  if p > 0 and p < 6 {{ return {f}(p - 1, xs) + p }}\n" if r.random() < 0.5 else ""
-            out += f"fn {f}(p: int, xs: [int]) -> int {{\n  let qb = [true, false, true, true, false, false, true, true]\n  let qf = [0.5; 8]\n  let z = 1\n{rec}{self.block(s, 2, '  ')}  return {self.i(s)}\n}}\n"
+            rec = f"  if p > 0 and p < 6 {{ return {f}(p - 1, var xs) + p }}\n" if r.random() < 0.5 else ""
+            out += f"fn {f}(p: int, var xs: [int]) -> int {{\n  var qb = [true, false, true, true, false, false, true, true]\n  var qf = [0.5; 8]\n  let z = 1\n{rec}{self.block(s, 2, '  ')}  return {self.i(s)}\n}}\n"
             fns.append(f)
-        out += "let z = 1\nlet li = [1, 2, 3, 4, 5, 6, 7, 8]\nlet lk = [0; 8]\nlet lb = [true, false, true, true, false, false, true, true]\nlet le: [bool] = []\nlet lf = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]\nvar x = 7\n"
+        out += "let z = 1\nvar li = [1, 2, 3, 4, 5, 6, 7, 8]\nvar lk = [0; 8]\nvar lb = [true, false, true, true, false, false, true, true]\nvar le: [bool] = []\nvar lf = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]\nvar x = 7\n"
         s = dict(int=["x"], var=["x"], li=["li", "lk"], lb=["lb"], lf=["lf"], loop=[], fn=fns)
         for _ in range(r.randint(3, 8)):
             out += self.stmt(s, 3, "")

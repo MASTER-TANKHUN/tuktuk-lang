@@ -171,7 +171,7 @@ impl Parser<'_> {
                 return Err(Error::new("too-complex", &field_span, message).hint("keep many values in a list"));
             }
             self.expect(":", "and a type after the field name")?;
-            fields.push(Param { name: field, span: field_span, ty: self.ty()? });
+            fields.push(Param { name: field, span: field_span, ty: self.ty()?, can_change: false });
             separated = self.accept(Token::Symbol(","));
         }
         if fields.is_empty() {
@@ -186,13 +186,14 @@ impl Parser<'_> {
         self.expect("(", "after the function name")?;
         let mut params = Vec::new();
         while *self.peek() != Token::Symbol(")") {
+            let can_change = self.accept(Token::Key("var"));
             let (name, span) = self.name("the parameter")?;
             if params.len() == MAX_PARAMS {
                 let message = format!("a function can't have more than {MAX_PARAMS} parameters");
                 return Err(Error::new("too-complex", &span, message).hint("pass many values in a list"));
             }
             self.expect(":", "and a type after the parameter name")?;
-            params.push(Param { name, span, ty: self.ty()? });
+            params.push(Param { name, span, ty: self.ty()?, can_change });
             if !self.accept(Token::Symbol(",")) {
                 break;
             }
@@ -521,6 +522,9 @@ impl Parser<'_> {
                 self.advance();
                 let value = self.expr()?;
                 Expr { kind: ExprKind::Named(name, Box::new(value)), span: start..self.previous_end() }
+            } else if self.accept(Token::Key("var")) {
+                let place = self.expr()?;
+                Expr { kind: ExprKind::Var(Box::new(place)), span: start..self.previous_end() }
             } else {
                 self.expr()?
             });

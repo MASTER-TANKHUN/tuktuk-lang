@@ -9,6 +9,7 @@ mod codegen;
 mod error;
 mod lexer;
 mod memory;
+mod ownership;
 mod parser;
 mod profile;
 mod runtime;

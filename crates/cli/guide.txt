@@ -7,17 +7,20 @@ exceptions or classes. Every example here is run by the tests.
 
 - One statement on each line. Use `;` to put two on one line.
 - Comments start with `#`.
-- `let` can't change, `var` can. `const` is one written value that the whole file can use.
+- `let` can't change, `var` can. That includes the items of a list and the fields of a struct.
+  `const` is one written value that the whole file can use.
 - Types never convert by themselves. Use `int(...)`, `float(...)` and `str(...)`. Only a whole number
   written by itself fits a float: `let x: float = 3` works, `let x: float = 1 / 2` is an error, and
   `1.0 / 2` is 0.5.
 - Conditions must be `bool`. There is no "truthy" value: write `if n != 0`, not `if n`.
 - Functions can't see variables outside them, only `const`. Pass what they need.
 - Lists start at index 0. Ranges don't include their end.
-- Lists are shared, not copied: a function that changes a list changes the caller's list.
-- A struct is copied: `let b = a` and passing it to a function give their own copy.
-- `for x in list` visits the items the list had when the loop started, also if the loop adds more.
-  Items that `pop` takes out before their turn aren't visited.
+- Every value has one owner. After `var b = a`, changing `b` never changes `a`, whatever they hold:
+  numbers, lists and structs all work the same.
+- A function can read its parameters, not change them. To change the caller's value, write `var` in
+  both places: `fn add(var list: [int])` and `add(var items)`.
+- A list can't change while `for x in list` goes through it. What `pop(a)` or `f(var a)` changes
+  can't be used again in the same statement.
 
 ## Values and variables
 
@@ -206,10 +209,42 @@ fn first_power_above(limit: int) -> int {
 1024
 ```
 
+A parameter with `var` is the caller's own value, so a change reaches the caller. The call says
+`var` too. It works for a variable, an item such as `grid[0]` and a field such as `road.cost`.
+
+```tuktuk
+fn add_twice(var list: [int], n: int) {
+  push(list, n)
+  push(list, n)
+}
+
+fn take(var stock: int, wanted: int) -> int {
+  let got = min(stock, wanted)
+  stock -= got
+  return got
+}
+
+var items = [1]
+add_twice(var items, 5)
+print(items)
+
+var stock = 3
+print(take(var stock, 2))
+print(take(var stock, 2))
+print(stock)
+```
+
+```output
+[1, 5, 5]
+2
+1
+0
+```
+
 ## Lists
 
 ```tuktuk
-let xs = [3, 1]
+var xs = [3, 1]
 push(xs, 2)
 xs[0] = 30
 xs[1] += 5
@@ -219,7 +254,7 @@ print(xs[len(xs) - 1])
 let zeros = [0; 4]
 print(zeros)
 
-let names: [text] = []
+var names: [text] = []
 push(names, "Mali")
 print(names)
 ```
@@ -231,18 +266,25 @@ print(names)
 ["Mali"]
 ```
 
-A list of lists is built with `push`, because `[value; count]` repeats the same value:
+A list is a value, like a number. Another variable gets its own list, and so does every item of
+`[value; count]`:
 
 ```tuktuk
-let grid: [[int]] = []
-for row in 0..2 { push(grid, [0; 3]) }
+var grid = [[0; 3]; 2]
 grid[1][2] = 5
+let before = grid
+grid[0][0] = 7
 print(grid)
+print(before)
 ```
 
 ```output
+[[7, 0, 0], [0, 0, 5]]
 [[0, 0, 0], [0, 0, 5]]
 ```
+
+This is cheap. A list is only copied when two places really need their own: reading one, passing
+it to a function, and storing or returning a list that nothing uses afterwards copy nothing.
 
 ## Structs
 
@@ -264,7 +306,7 @@ print(road)
 print(saved.cost)
 print(cheaper(road, 5))
 
-let roads: [Road] = []
+var roads: [Road] = []
 push(roads, Road(cost: 7, to: 1))
 push(roads, road)
 roads[0].cost += 1
@@ -306,7 +348,7 @@ print(sqrt(float(16)))
 print(str(5) + "!")
 print(max(abs(-3), 2))
 
-let stack = [1, 2, 3]
+var stack = [1, 2, 3]
 swap(stack, 0, 2)
 print(pop(stack))
 print(stack)
@@ -333,6 +375,8 @@ print(stack)
 | `range(10)`, `range(0, 10, 2)` | `0..10`, `0..10 step 2` |
 | `range(9, -1, -1)` | `reverse 0..10` |
 | `xs.append(v)`, `xs.length` | `push(xs, v)`, `len(xs)` |
+| `&mut x`, `ref x`, `inout x`, a pointer | `var x`, in the parameter and in the call |
+| `copy(xs)`, `xs.clone()`, `xs[:]` | `var ys = xs` |
 | `a[i], a[j] = a[j], a[i]` | `swap(a, i, j)` |
 | `class`, `type Road struct`, `{ to: 1 }` | `struct Road { to: int }` and `Road(to: 1)` |
 | `string`, `str`, `boolean`, `List<int>` | `text`, `text`, `bool`, `[int]` |

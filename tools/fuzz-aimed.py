@@ -9,10 +9,10 @@ EDGE = [0, 1, -1, 2, -2, 3, 5, 7, 9, MAX, MAX-1, -MAX, -MAX+1, MAX//3, MAX//3+1,
 def num(r): return r.choice([str(r.randint(-9, 9)), str(r.choice(EDGE)), str(r.randint(-10**18, 10**18))])
 def flt(r): return r.choice(["1.5", "-2.25", "0.1", "1.0e308", "-1.0e308", "3.0e-310", "0.0", "-0.0", "1.0e16", "(0.0 / 0.0)", "(1.0 / 0.0)"])
 def rows(r):
-    n = r.randint(1, 12); m = r.randint(1, 12); o = ["let a: [float] = []", "let b: [float] = []"]
+    n = r.randint(1, 12); m = r.randint(1, 12); o = ["var a: [float] = []", "var b: [float] = []"]
     o += [f"push(a, {flt(r)})" for _ in range(n)] + [f"push(b, {flt(r)})" for _ in range(m)]
-    if r.random() < .3: o.append("let c = a")
-    else: o.append("let c = b")
+    if r.random() < .3: o.append("var c = a")
+    else: o.append("var c = b")
     o += [f"let p = {r.choice([r.randint(-2, 6), r.randint(0, 3), r.choice(EDGE)])}", f"let q = {r.choice([r.randint(0, 3), r.choice(EDGE)])}", f"let k = {flt(r)}", f"let w = {r.randint(0, 5)}"]
     def ix(): return r.choice(["j", "p + j", "j + w", "w * 1 + j", "j + p * q", "p * w + j", "2 + j", "j + j", "w - j", "j * w + j", "w + j - 1"])
     lo, hi = r.choice([0, 0, 1, -1, 2, 5]), r.choice(["len(a)", "len(b)", str(r.randint(-1, 14)), "3"])
@@ -22,13 +22,13 @@ def rows(r):
     return "\n".join(o + [f"for i in 0..{rep} {{", f"  for j in {lo}..{hi} {{", f"    {body}", "  }", "  print(a)", "}", "print(b)", "print(c)"])
 def scratch(r):
     ty, val, other = r.choice([("int", "i", "7"), ("bool", "i % 2 == 0", "true"), ("float", "0.5", "float(i)")])
-    ops = [f"xs[i % 4] = {other}", "print(len(xs))", "for v in xs { print(v) }", "print(xs[0])", "print(xs)", "push(xs, xs[0])", "push(keep, xs)", "let ys = xs; ys[0] = " + other, "take(xs)",
-           "if i == 2 { continue }", "if i == 3 { break }", "let xs = [i; i]; print(len(xs))", "for k in 0..2 { let zs = [" + val + f"; k + i]; print(len(zs)); if len(zs) > 1 {{ zs[1] = {other}; print(zs[1]) }} }}", "print(xs[i])", "print(\"{xs}\")", "print(xs[len(xs) - 1])", "let g = [xs, xs]; g[0][0] = " + other + "; print(xs[0])", "for v in xs { xs[1] = " + other + "; print(v) }"]
+    ops = [f"xs[i % 4] = {other}", "print(len(xs))", "for v in xs { print(v) }", "print(xs[0])", "print(xs)", "push(xs, xs[0])", "push(keep, xs)", "var ys = xs; ys[0] = " + other, "take(var xs)",
+           "if i == 2 { continue }", "if i == 3 { break }", "let xs = [i; i]; print(len(xs))", "for k in 0..2 { var zs = [" + val + f"; k + i]; print(len(zs)); if len(zs) > 1 {{ zs[1] = {other}; print(zs[1]) }} }}", "print(xs[i])", "print(\"{xs}\")", "print(xs[len(xs) - 1])", "var g = [xs, xs]; g[0][0] = " + other + "; print(xs[0])", "let zs = xs; for v in zs { xs[1] = " + other + "; print(v) }"]
     size = r.choice(["4", "i + 4", "8 - i", "i", "5 - i * 2", "4", "n"])
-    body = [f"let xs = [{val}; {size}]"] + r.sample(ops, r.randint(1, 5))
+    body = [f"var xs = [{val}; {size}]"] + r.sample(ops, r.randint(1, 5))
     loop = r.choice(["for i in 0..5 {", "for i in 0..n {"])
-    f = [f"let keep: [[{ty}]] = []", "let n = 4", loop] + ["  " + b for b in body] + ["}", "print(keep)"]
-    h = [f"fn take(xs: [{ty}]) {{ xs[0] = xs[len(xs) - 1]; print(xs) }}"]
+    f = [f"var keep: [[{ty}]] = []", "let n = 4", loop] + ["  " + b for b in body] + ["}", "print(keep)"]
+    h = [f"fn take(var xs: [{ty}]) {{ xs[0] = xs[len(xs) - 1]; print(xs) }}"]
     if r.random() < .5:
         rec = r.random() < .5
         f = [f"fn work(d: int) -> int {{"] + f + (["if d > 0 { print(work(d - 1)) }"] if rec else []) + ["return len(keep)", "}", "print(work(2))", "print(work(1))"]
@@ -45,17 +45,17 @@ def select(r):
     return "\n".join(o + ["print(x)"])
 def texts(r):
     w = ["", "a", "abc", "abcdef", "abcdefg", "abcdefgh", "ก", "กข", "กขค", "ที่", "😀", "😀abc", "\\n", "\\t\\\"", "0"]
-    o = [f'var s = "{r.choice(w)}"', f'var t = "{r.choice(w)}"', "let l: [text] = []", "let b = [true, false]"]
+    o = [f'var s = "{r.choice(w)}"', f'var t = "{r.choice(w)}"', "var l: [text] = []", "var b = [true, false]"]
     for _ in range(r.randint(3, 10)):
         o.append(r.choice(["s = s + t", "t = t + s", f's = "{r.choice(w)}"', f"t = str({num(r)})", f"s = str({r.choice([-999999, -1000000, 9999999, 10000000, 0, -1, 999999])})", "t = str(1 == 1)", f"s = str({flt(r)})", "push(l, s)", "print(s == t)", "print(len(s))", 'print("{s}{t}")', "print(l)", 'print(s != "" + t)', "push(b, s == t)", "print(b)", "let bb = [b, b]; print(bb)", "print([s, t])", "s = str(b)", "if len(s) > 60 { s = t }", "b[0] = not b[1]"]))
     return "\n".join(o + ["print(s)", "print(t)", "print(l)", "for v in b { print(v) }"])
 def recur(r):
     b = r.choice([1, 2, 3]); bad = r.choice(["n", "n - 1", "n - 2", "n + 1"])
-    return "\n".join(["let a = [3, 1, 4]", f"print(g({r.randint(0, 14)}, a))", "print(a)", "fn g(n: int, a: [int]) -> int {", f"  if n < {b} {{", f"    return {r.choice(['n', '1', '100 / (' + bad + ')', 'a[n]', 'a[n + 2]'])}", "  }", f"  a[n % 3] {r.choice(['+=', '-=', '*=', '='])} n", r.choice(["  var t = 0\n  for i in 0..2 { t += g(n - 1 - i, a) }\n  return t", "  return g(n - 1, a) + g(n - 2, a)", "  return n * g(n - 1, a)", "  return g(n - 1, a) * 1000003 + a[0]", "  let r = g(n / 2, a)\n  if r > 5 { return g(n - 3, a) }\n  return r"]), "}"])
+    return "\n".join(["var a = [3, 1, 4]", f"print(g({r.randint(0, 14)}, var a))", "print(a)", "fn g(n: int, var a: [int]) -> int {", f"  if n < {b} {{", f"    return {r.choice(['n', '1', '100 / (' + bad + ')', 'a[n]', 'a[n + 2]'])}", "  }", f"  a[n % 3] {r.choice(['+=', '-=', '*=', '='])} n", r.choice(["  var t = 0\n  for i in 0..2 { t += g(n - 1 - i, var a) }\n  return t", "  let p = g(n - 1, var a)\n  return p + g(n - 2, var a)", "  return n * g(n - 1, var a)", "  let p = g(n - 1, var a)\n  return p * 1000003 + a[0]", "  let r = g(n / 2, var a)\n  if r > 5 { return g(n - 3, var a) }\n  return r"]), "}"])
 def overlap(r):
     n = r.randint(3, 20); w, a, b = r.randint(0, 4), r.randint(0, 5), r.randint(0, 5); lo = r.randint(0, 2)
     ix = lambda v: r.choice([f"j + {v}", f"{v} + j", f"p * {v} + j", f"j + p * {v}"])
-    return "\n".join(["let a: [float] = []", f"for i in 0..{n} {{ push(a, float(i * 7 % 5 + 1) * 0.5) }}", f"let c = {r.choice(['a', 'a', '[0.5; 12]'])}", "let p = 1", f"let k = {r.choice(['1.5', '0.1', '-2.0'])}",
+    return "\n".join(["var a: [float] = []", f"for i in 0..{n} {{ push(a, float(i * 7 % 5 + 1) * 0.5) }}", f"var c = {r.choice(['a', 'a', '[0.5; 12]'])}", "let p = 1", f"let k = {r.choice(['1.5', '0.1', '-2.0'])}",
         f"for j in {lo}..{r.randint(lo, n + 1)} {{ {r.choice(['a', 'c'])}[{ix(a)}] {r.choice(['+=', '-='])} k * {r.choice(['a', 'c'])}[{ix(b)}] }}", "print(a)", "print(c)"])
 def nested(r):
     ty, v, o = r.choice([("int", "d * 10 + i", "v"), ("bool", "i == d", "v"), ("float", "float(d)", "v")])

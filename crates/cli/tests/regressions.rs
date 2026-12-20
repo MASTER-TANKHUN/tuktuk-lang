@@ -112,7 +112,7 @@ fn whole_numbers_never_change_meaning_silently() {
 
 #[test]
 fn a_loop_visits_the_items_the_list_had_at_the_start() {
-    prints("04", "let xs = [1, 2]\nfor x in xs {\n  push(xs, x * 10)\n  xs[1] = 7\n  print(x)\n}\nprint(xs)", "1\n7\n[1, 7, 10, 70]");
+    prints("04", "var xs = [1, 2]\nlet start = xs\nfor x in start {\n  push(xs, x * 10)\n  xs[1] = 7\n  print(x)\n}\nprint(xs)", "1\n2\n[1, 7, 10, 20]");
 }
 
 #[test]
@@ -161,33 +161,33 @@ fn checking_time_grows_with_the_file_not_its_square() {
 }
 
 #[test]
-fn typed_list_storage_survives_growth_and_aliasing() {
+fn typed_list_storage_survives_growth_and_copies() {
     prints("widths", r#"
-let flags = [true; 9]
-let rows = [flags, [false, true]]
+var flags = [true; 9]
+var rows = [flags, [false, true]]
 for i in 0..200 { push(rows[0], i % 2 == 0) }
 flags[8] = false
 var total = 0
 for f in flags { if f { total += 1 } }
 print(total)
 print(rows[1])
-let x = [1.5, -0.0]
+var x = [1.5, -0.0]
 push(x, 2.25)
 x[0] *= x[2]
-print(x)"#, "108\n[false, true]\n[3.375, -0.0, 2.25]");
+print(x)"#, "8\n[false, true]\n[3.375, -0.0, 2.25]");
     mistakes("bad-byte-count", "let x = [false; -1]", &["bad-list-size 1"]);
 }
 
 #[test]
 fn conditions_short_circuit_across_loop_edges() {
     prints("branches", r#"
-fn tick(c: [int]) -> bool { c[0] += 1; return c[0] < 4 }
-let c = [0]
-while not (false or not tick(c)) and c[0] < 10 {
-  if c[0] == 1 or false and 1 / 0 == 2 { continue }
-  print(c[0])
+fn tick(var c: int) -> bool { c += 1; return c < 4 }
+var c = 0
+while not (false or not tick(var c)) {
+  if c == 1 or false and 1 / 0 == 2 { continue }
+  print(c)
 }
-print(c[0])"#, "2\n3\n4");
+print(c)"#, "2\n3\n4");
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn conditional_arithmetic_checks_only_the_chosen_line() {
 #[test]
 fn row_loops_check_aliases_tails_and_first_failure() {
     prints("row", r#"
-let d = [0.0; 19]
+var d = [0.0; 19]
 let s = [1.5; 19]
 for j in 1..19 { d[j] += 2.0 * s[j] }
 for j in 0..18 { d[1 + j] += 1.0 * d[j] }
@@ -221,8 +221,8 @@ let m = 9223372036854775807
 for j in 1..1 { d[m * 2 + j] -= 2.0 * s[j] }
 for j in 1..2 { d[0 * j + j] += 1.0 * s[j] }
 print(d[1])"#, "54.0\n-30.0\n-28.5");
-    mistakes("row-end", "let a = [1.0; 4]\nfor j in 0..6 { a[j] -= 2.0 * a[2 + j] }", &["index-out-of-range 2"]);
-    mistakes("row-overflow", "let m = 9223372036854775807\nlet a = [1.0]\nfor j in 0..1 { a[m * 2 + j] += 1.0 * a[j] }", &["result-too-big 3"]);
+    mistakes("row-end", "var a = [1.0; 4]\nfor j in 0..6 { a[j] -= 2.0 * a[2 + j] }", &["index-out-of-range 2"]);
+    mistakes("row-overflow", "let m = 9223372036854775807\nvar a = [1.0]\nfor j in 0..1 { a[m * 2 + j] += 1.0 * a[j] }", &["result-too-big 3"]);
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn long_thai_filename_has_room_for_build_temp() {
 #[test]
 fn inline_text_keeps_utf8_and_long_text_handles() {
     prints("short-text", r#"
-let texts = ["", "กข!", "กขค", "1234567", "12345678"]
+var texts = ["", "กข!", "กขค", "1234567", "12345678"]
 for i in 0..1000 { push(texts, "ข้อความ {i}") }
 print(texts[2] == "ก" + "ขค")
 print(len(texts[1]))
@@ -265,9 +265,9 @@ fn loop_buffers_reset_every_element_and_keep_distinct_slots() {
     prints("temporary-lists", r#"
 var total = 0
 for i in 0..12 {
-  let xs = [i; i % 4]
-  let flags = [i % 2 == 0; 5]
-  let ys = [float(i); 3]
+  var xs = [i; i % 4]
+  var flags = [i % 2 == 0; 5]
+  var ys = [float(i); 3]
   if len(xs) > 0 {
     for x in xs { total += x }
     xs[0] = -999
@@ -283,7 +283,7 @@ var x = 0
 for i in 0..5 {
   let a = [i; 4]
   for j in 0..3 {
-    let b = [j; 4]
+    var b = [j; 4]
     b[1] += a[2]
     x += b[1]
   }
@@ -295,8 +295,8 @@ print(x)"#, "55");
 #[test]
 fn loop_buffers_keep_escaping_and_growing_lists_independent() {
     prints("list-history", r#"
-fn remember(history: [[int]], row: [int]) { push(history, row) }
-let history: [[int]] = []
+fn remember(var history: [[int]], row: [int]) { push(history, row) }
+var history: [[int]] = []
 for k in 0..3 {
   let a = [k; 2]
   push(history, a)
@@ -304,8 +304,8 @@ for k in 0..3 {
   let alias = b
   push(history, alias)
   let c = [k + 20; 1]
-  remember(history, c)
-  let d = [k; 0]
+  remember(var history, c)
+  var d = [k; 0]
   push(d, k + 30)
   push(history, d)
 }

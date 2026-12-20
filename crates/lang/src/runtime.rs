@@ -314,7 +314,8 @@ const _: () = assert!(LEN == std::mem::offset_of!(List<u8>, len) as i32);
 const _: () = assert!(CAPACITY == std::mem::offset_of!(List<u8>, capacity) as i32);
 
 impl<T> List<T> {
-    const EMPTY: Self = List { items: std::ptr::dangling_mut(), len: 0, capacity: 0 };
+    /// The address fits every type of item, because a copy only knows their size.
+    const EMPTY: Self = List { items: std::ptr::dangling_mut::<i64>().cast(), len: 0, capacity: 0 };
 
     /// A header that stays in place while the items move, because lists are shared.
     fn new(line: i64) -> *mut Self {
@@ -395,6 +396,77 @@ pub extern "C" fn new_list<T: Item>(len: i64, fill: i64, line: i64) -> i64 {
         }
     }
     list as i64
+}
+
+/// How a list keeps items with this tag: the bytes for each, and the lists inside one, each with
+/// its place and tag.
+fn item_shape(tag: i64) -> (usize, Vec<(usize, i64)>) {
+    match tag {
+        2 => (1, Vec::new()),
+        STRUCT..LIST => SHAPES.with_borrow(|shapes| {
+            let fields = &shapes[(tag - STRUCT) as usize].1;
+            let lists = fields.iter().enumerate().filter(|(_, (_, tag))| *tag >= LIST);
+            (8 * fields.len(), lists.map(|(i, (_, tag))| (8 * i, *tag)).collect())
+        }),
+        _ if tag >= LIST => (8, vec![(0, tag)]),
+        _ => (8, Vec::new()),
+    }
+}
+
+/// A new list with the same items. The lists inside are copied too, one after another rather
+/// than each inside the last, because they can be nested without end.
+pub extern "C" fn copy_list(mut list: i64, tag: i64, line: i64) -> i64 {
+    let mut todo = vec![(&raw mut list, tag)];
+    while let Some((place, tag)) = todo.pop() {
+        let (size, inside) = item_shape(tag - LIST);
+        // SAFETY: the tag says what the list at `place` holds. The copy has room for as many items
+        // of `size` bytes, and only its own items are changed afterwards.
+        unsafe {
+            let old = &*(*place as *const List<u8>);
+            let new = List::<u8>::new(line);
+            if old.len > 0 {
+                (*new).reserve(old.len, size, old.len as i64, line);
+                std::ptr::copy_nonoverlapping(old.items, (*new).items, old.len * size);
+                (*new).len = old.len;
+            }
+            *place = new as i64;
+            for &(offset, tag) in &inside {
+                todo.extend((0..(*new).len).map(|i| ((*new).items.add(i * size + offset).cast(), tag)));
+            }
+        }
+    }
+    list
+}
+
+/// `[value; count]` for a value with lists in it: every item gets its own. `fill` is the address
+/// of one item.
+pub extern "C" fn new_copies(len: i64, fill: i64, tag: i64, line: i64) -> i64 {
+    let count = count(len, line);
+    let (size, inside) = item_shape(tag);
+    let list = List::<u8>::new(line);
+    if count > 0 {
+        // SAFETY: the header was just made, and then it has room for `count` items of `size` bytes.
+        // `fill` points at one, and the tag says where its lists are.
+        unsafe {
+            (*list).reserve(count, size, len, line);
+            for i in 0..count {
+                let item = (*list).items.add(i * size);
+                std::ptr::copy_nonoverlapping(fill as *const u8, item, size);
+                for &(offset, tag) in &inside {
+                    let place = item.add(offset).cast::<i64>();
+                    *place = copy_list(*place, tag, line);
+                }
+            }
+            (*list).len = count;
+        }
+    }
+    list as i64
+}
+
+/// Gives the list at `target` the items of `source`, which nothing else uses.
+pub extern "C" fn replace_list(target: i64, source: i64) {
+    // SAFETY: both are lists with the same type of items.
+    unsafe { *(target as *mut List<u8>) = std::ptr::read(source as *const List<u8>) }
 }
 
 /// Only for a full list, like `push_row`: compiled code writes the item itself while there is room.

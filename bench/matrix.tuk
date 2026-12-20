@@ -1,7 +1,7 @@
 let n = 600
-let a = [0.0; n * n]
-let b = [0.0; n * n]
-let c = [0.0; n * n]
+var a = [0.0; n * n]
+var b = [0.0; n * n]
+var c = [0.0; n * n]
 for i in 0..n * n {
   a[i] = float(i % 10)
   b[i] = float(i % 7)

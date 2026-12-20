@@ -24,14 +24,18 @@ pub struct TFunction {
     pub params: usize,
     pub returns: Type,
     pub body: Vec<TStmt>,
+    /// For each parameter, whether it has `var`.
+    pub var_params: Vec<bool>,
     /// Local IDs with a single loop-local definition and no escaping uses.
     pub scratch: HashSet<usize>,
-    /// Calls `pop`, the only thing that makes a list shorter.
-    pub pops: bool,
+    /// Locals that only look at a list some other variable owns (see `ownership`).
+    pub borrowed: HashSet<usize>,
     pub line: u32,
 }
 
 pub enum TStmt {
+    /// The definition of a variable. `Set` changes one that is there already.
+    Let(usize, TExpr),
     Set(usize, TExpr),
     SetField { local: usize, field: usize, value: TExpr },
     /// `field`: only that field of the item changes.
@@ -40,8 +44,7 @@ pub enum TStmt {
     If(TExpr, Vec<TStmt>, Vec<TStmt>),
     While(TExpr, Vec<TStmt>),
     ForRange { local: usize, from: TExpr, to: TExpr, step: Option<TExpr>, reverse: bool, body: Vec<TStmt> },
-    /// `may_pop`: the body calls `pop`, or a function that could.
-    ForEach { local: usize, list: TExpr, may_pop: bool, body: Vec<TStmt> },
+    ForEach { local: usize, list: TExpr, body: Vec<TStmt> },
     Return(Option<TExpr>),
     Break,
     Continue,
@@ -71,6 +74,12 @@ pub enum TKind {
     List(Vec<TExpr>),
     Repeat(Box<TExpr>, Box<TExpr>),
     If(Box<TExpr>, Box<TExpr>, Box<TExpr>),
+    /// An argument for a `var` parameter: always a place that can change.
+    Var(Box<TExpr>),
+    /// Added by `ownership`: a list taken from a place that keeps its own, so it needs a copy.
+    Copy(Box<TExpr>),
+    /// Added by `ownership`: a variable, or a field of one, that nothing uses afterwards.
+    Move(Box<TExpr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,8 +181,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         loops: 0,
         scratch: HashSet::new(),
         calls_user: false,
-        pops: false,
-        may_pop: false,
+        looping: Vec::new(),
         errors: Vec::new(),
     };
     let no_consts = HashMap::new();
@@ -208,9 +216,19 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         errors.sort_by_key(|e| e.span.start);
         return Err(errors);
     }
-    functions.push(TFunction { locals: main.locals, params: 0, returns: Type::Nothing, body, scratch: main.scratch, pops: main.pops, line: 1 });
+    functions.push(TFunction {
+        locals: main.locals,
+        params: 0,
+        returns: Type::Nothing,
+        body,
+        var_params: Vec::new(),
+        scratch: main.scratch,
+        borrowed: HashSet::new(),
+        line: 1,
+    });
     let fields = |def: &StructDef| def.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
-    let structs = program.structs.iter().map(|def| TStruct { name: def.name.clone(), fields: fields(def) }).collect();
+    let structs: Vec<TStruct> = program.structs.iter().map(|def| TStruct { name: def.name.clone(), fields: fields(def) }).collect();
+    functions.iter_mut().for_each(|function| crate::ownership::settle(function, &structs));
     Ok(TProgram { structs, main: functions.len() - 1, functions })
 }
 
@@ -218,7 +236,8 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
 enum Origin {
     Let,
     Var,
-    ParamOrLoop,
+    Param,
+    Loop,
 }
 
 struct Checker<'a> {
@@ -239,16 +258,16 @@ struct Checker<'a> {
     loops: u32,
     scratch: HashSet<usize>,
     calls_user: bool,
-    pops: bool,
-    /// Seen a `pop` or a call since the innermost `for x in list` began.
-    may_pop: bool,
+    /// The variables that the loops around this place go through.
+    looping: Vec<usize>,
     errors: Vec<Error>,
 }
 
 impl<'a> Checker<'a> {
     fn function(mut self, function: &Function) -> (TFunction, Vec<Error>) {
         for param in &function.params {
-            if let Err(error) = self.define(&param.name, param.ty.clone(), Origin::ParamOrLoop, &param.span) {
+            let origin = if param.can_change { Origin::Var } else { Origin::Param };
+            if let Err(error) = self.define(&param.name, param.ty.clone(), origin, &param.span) {
                 self.errors.push(error);
             }
         }
@@ -262,11 +281,12 @@ impl<'a> Checker<'a> {
         let checked = TFunction {
             locals: self.locals,
             params: function.params.len(),
+            var_params: function.params.iter().map(|param| param.can_change).collect(),
             returns: function.returns.clone(),
             // A shared site cannot have two active invocations. Only leaf
             // functions and the non-callable top level satisfy this proof.
             scratch: if self.calls_user { HashSet::new() } else { self.scratch },
-            pops: self.pops,
+            borrowed: HashSet::new(),
             body,
             line: self.lines.line(function.span.start),
         };
@@ -357,7 +377,7 @@ impl<'a> Checker<'a> {
                 Ok(stmt) => {
                     // No intervening effects: an adjacent update of the same
                     // constant local may replace the previous assignment.
-                    if let Some(TStmt::Set(id, last)) = checked.last_mut()
+                    if let Some(TStmt::Let(id, last) | TStmt::Set(id, last)) = checked.last_mut()
                         && let TKind::Int(n) = last.kind
                         && let TStmt::Set(next, rhs) = &stmt
                         && id == next
@@ -401,6 +421,7 @@ impl<'a> Checker<'a> {
     }
 
     fn statement(&mut self, stmt: &Stmt) -> Result<TStmt> {
+        changes_once(&stmt.kind)?;
         Ok(match &stmt.kind {
             StmtKind::Define { name, can_change, ty, value } => {
                 let value = match ty {
@@ -409,13 +430,13 @@ impl<'a> Checker<'a> {
                 };
                 let origin = if *can_change { Origin::Var } else { Origin::Let };
                 let id = self.define(name, value.ty.clone(), origin, &stmt.span)?;
-                if self.loops > 0 && origin == Origin::Let
+                if self.loops > 0
                     && let TKind::Repeat(item, _) = &value.kind
                     && matches!(item.ty, Type::Int | Type::Float | Type::Bool)
                 {
                     self.scratch.insert(id);
                 }
-                TStmt::Set(id, value)
+                TStmt::Let(id, value)
             }
             StmtKind::Assign { target, op, value } => self.assign(target, *op, value)?,
             StmtKind::Expr(expr) => {
@@ -438,7 +459,7 @@ impl<'a> Checker<'a> {
                 let to = self.value_of(to, &Type::Int)?;
                 let step = step.as_ref().map(|step| self.value_of(step, &Type::Int)).transpose()?;
                 self.scoped(|c| {
-                    let local = c.define(name, Type::Int, Origin::ParamOrLoop, &stmt.span)?;
+                    let local = c.define(name, Type::Int, Origin::Loop, &stmt.span)?;
                     Ok(TStmt::ForRange { local, from, to, step, reverse: *reverse, body: c.loop_body(body) })
                 })?
             }
@@ -449,12 +470,12 @@ impl<'a> Checker<'a> {
                         .hint("use a list, or a range such as `0..10`"));
                 };
                 self.scoped(|c| {
-                    let local = c.define(name, *item, Origin::ParamOrLoop, &stmt.span)?;
-                    let before = std::mem::take(&mut c.may_pop);
+                    let local = c.define(name, *item, Origin::Loop, &stmt.span)?;
+                    let outer = c.looping.len();
+                    checked.roots(&mut c.looping);
                     let body = c.loop_body(body);
-                    let may_pop = c.may_pop;
-                    c.may_pop |= before;
-                    Ok(TStmt::ForEach { local, list: checked, may_pop, body })
+                    c.looping.truncate(outer);
+                    Ok(TStmt::ForEach { local, list: checked, body })
                 })?
             }
             StmtKind::Return(value) => {
@@ -488,6 +509,8 @@ impl<'a> Checker<'a> {
         match &target.kind {
             ExprKind::Name(name) => {
                 let local = self.changeable(name, &target.span)?;
+                // A buffer belongs to one list for good.
+                self.scratch.remove(&local);
                 let ty = self.locals[local].clone();
                 let value = match op {
                     None => self.value_of(value, &ty)?,
@@ -518,12 +541,14 @@ impl<'a> Checker<'a> {
                     return Err(Error::new("bad-target", &target.span, "only a field of a variable or of a list item can be changed")
                         .hint("store the struct with `var` first"));
                 };
+                self.place(list)?;
                 let (list, index, item) = self.item(list, index)?;
                 let (field, ty) = self.field(&item, name, &target.span)?;
                 let value = self.item_value(op, value, ty, line, &whole)?;
                 Ok(TStmt::SetItem { list, index, field: Some(field), op, value, line })
             }
             ExprKind::Index(list, index) => {
+                self.place(list)?;
                 let (list, index, item) = self.item(list, index)?;
                 let value = self.item_value(op, value, item, line, &whole)?;
                 Ok(TStmt::SetItem { list, index, field: None, op, value, line })
@@ -548,6 +573,16 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Makes sure that this can change, and gives the variable it belongs to.
+    fn place(&self, target: &Expr) -> Result<usize> {
+        match &target.kind {
+            ExprKind::Name(name) => self.changeable(name, &target.span),
+            ExprKind::Index(base, _) | ExprKind::Field(base, _) => self.place(base),
+            _ => Err(Error::new("bad-target", &target.span, "this value has no name, so the change would be lost")
+                .hint("store it with `var` first")),
+        }
+    }
+
     /// The local behind a name that is about to change.
     fn changeable(&self, name: &str, span: &Span) -> Result<usize> {
         if let Some(constant) = self.find_const(name) {
@@ -559,8 +594,13 @@ impl<'a> Checker<'a> {
         if origin != Origin::Var {
             return Err(Error::new("cannot-change", span, format!("`{name}` can't be changed")).hint(match origin {
                 Origin::Let => format!("define it with `var {name}` instead of `let {name}`"),
+                Origin::Param => format!("write `var {name}` in the parameters to change the caller's value, or copy it first: `var other = {name}`"),
                 _ => format!("copy it first: `var other = {name}`"),
             }));
+        }
+        if self.looping.contains(&local) {
+            let message = format!("`{name}` can't change while a `for` goes through it");
+            return Err(Error::new("changed-in-loop", span, message));
         }
         Ok(local)
     }
@@ -619,8 +659,8 @@ impl<'a> Checker<'a> {
         Ok(value)
     }
 
-    /// Only for immediate indexing, len, for-each, pop and swap. These operations
-    /// neither retain the list nor grow it. Child expressions use value().
+    /// Only for immediate indexing, len, for-each, pop and swap, and for a push or a `var`
+    /// argument after `place`. These operations don't retain the list. Child expressions use value().
     fn transient_value(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
         let mut value = self.expr(expr, want)?;
         if value.ty == Type::Nothing {
@@ -680,6 +720,10 @@ impl<'a> Checker<'a> {
                 return Err(Error::new("syntax", &expr.span, format!("`{name}:` only goes before the fields of a struct"))
                     .hint("functions take their values in order, without names"));
             }
+            ExprKind::Var(_) => {
+                return Err(Error::new("var-argument", &expr.span, "nothing here changes its value, so it takes no `var`")
+                    .hint("leave `var` out"));
+            }
             ExprKind::List(items) => return self.list(items, want, &expr.span),
             ExprKind::Repeat(value, count) => {
                 let want = match want {
@@ -687,10 +731,6 @@ impl<'a> Checker<'a> {
                     _ => None,
                 };
                 let item = self.value(value, want)?;
-                if matches!(item.ty, Type::List(_)) {
-                    return Err(Error::new("shared-list", &value.span, "every item would be the same list")
-                        .hint("start with an empty list and `push` a new list in a loop"));
-                }
                 let count = self.value_of(count, &Type::Int)?;
                 (Type::List(Box::new(item.ty.clone())), TKind::Repeat(Box::new(item), Box::new(count)))
             }
@@ -810,14 +850,36 @@ impl<'a> Checker<'a> {
             return Err(suggest(Error::new("unknown-function", span, format!("there is no function `{name}`")), name, known));
         };
         self.calls_user = true;
-        self.may_pop = true;
         count_args(name, function.params.len(), args, span).map_err(|error| {
-            let params: Vec<_> = function.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+            let params: Vec<_> = function.params.iter().map(|p| format!("{}{}: {}", if p.can_change { "var " } else { "" }, p.name, p.ty)).collect();
             error.hint(format!("it is defined as `fn {name}({})`", params.join(", ")))
         })?;
-        let args = args.iter().zip(&function.params).map(|(arg, param)| self.value_of(arg, &param.ty));
+        let args = args.iter().zip(&function.params).map(|(arg, param)| self.argument(name, arg, param));
         let args = args.collect::<Result<Vec<_>>>()?;
         Ok(TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line })
+    }
+
+    fn argument(&mut self, function: &str, arg: &Expr, param: &Param) -> Result<TExpr> {
+        let ExprKind::Var(place) = &arg.kind else {
+            if param.can_change {
+                let message = format!("`{function}` changes this value, so the call must say so");
+                return Err(Error::new("var-argument", &arg.span, message).hint("write `var` before it"));
+            }
+            return self.value_of(arg, &param.ty);
+        };
+        if !param.can_change {
+            let message = format!("`{function}` doesn't change `{}`, so it takes no `var`", param.name);
+            let hint = format!("leave `var` out, or write `var {}: {}` in the parameters of `{function}`", param.name, param.ty);
+            return Err(Error::new("var-argument", &arg.span, message).hint(hint));
+        }
+        let root = self.place(place)?;
+        self.scratch.remove(&root);
+        let value = self.transient_value(place, None)?;
+        if value.ty != param.ty {
+            let message = format!("`var {}` needs exactly {}, but this is {}", param.name, param.ty, value.ty);
+            return Err(Error::new("type-mismatch", &place.span, message));
+        }
+        Ok(TExpr { ty: value.ty.clone(), line: value.line, kind: TKind::Var(Box::new(value)) })
     }
 
     fn construct(&mut self, def: &StructDef, args: &[Expr], span: &Span) -> Result<TExpr> {
@@ -875,11 +937,13 @@ impl<'a> Checker<'a> {
                 Type::Int
             }
             Builtin::Push => {
-                let list = self.value(&args[0], None)?;
+                let list = self.transient_value(&args[0], None)?;
                 let Type::List(item) = list.ty.clone() else {
                     let message = format!("`push` needs a list, but this is {}", list.ty);
                     return Err(Error::new("not-a-list", &args[0].span, message));
                 };
+                let root = self.place(&args[0])?;
+                self.scratch.remove(&root);
                 values.push(list);
                 values.push(self.value_of(&args[1], &item)?);
                 Type::Nothing
@@ -890,13 +954,14 @@ impl<'a> Checker<'a> {
                     let message = format!("`pop` needs a list, but this is {}", list.ty);
                     return Err(Error::new("not-a-list", &args[0].span, message));
                 };
+                self.place(&args[0])?;
                 values.push(list);
-                (self.pops, self.may_pop) = (true, true);
                 *item
             }
             Builtin::Swap => {
                 let (list, first, _) = self.item(&args[0], &args[1])?;
                 values.extend([list, first, self.value_of(&args[2], &Type::Int)?]);
+                self.place(&args[0])?;
                 Type::Nothing
             }
             Builtin::Min | Builtin::Max | Builtin::Abs => {
@@ -940,6 +1005,81 @@ impl<'a> Checker<'a> {
             }
         };
         Ok(TExpr { ty, kind: TKind::Builtin(builtin, values), line })
+    }
+}
+
+impl TExpr {
+    /// The variables this value is read from without making a new one. None for a new value.
+    pub fn roots(&self, found: &mut Vec<usize>) {
+        match &self.kind {
+            TKind::Local(local) => found.push(*local),
+            TKind::Index(base, _) | TKind::Field(base, _) => base.roots(found),
+            TKind::If(_, then, otherwise) => {
+                then.roots(found);
+                otherwise.roots(found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A value that `pop` or a `var` argument changes can't be read anywhere else in the same
+/// statement: the answer would depend on which part runs first.
+fn changes_once(kind: &StmtKind) -> Result<()> {
+    let parts: Vec<&Expr> = match kind {
+        StmtKind::Define { value, .. } => vec![value],
+        StmtKind::Assign { target, value, .. } => vec![target, value],
+        StmtKind::Expr(value) | StmtKind::Return(Some(value)) => vec![value],
+        StmtKind::If { condition, .. } | StmtKind::While { condition, .. } => vec![condition],
+        StmtKind::ForRange { from, to, step, .. } => [from, to].into_iter().chain(step).collect(),
+        StmtKind::ForEach { list, .. } => vec![list],
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => return Ok(()),
+    };
+    let (mut names, mut changed) = (Vec::new(), Vec::new());
+    for part in parts {
+        visit(part, &mut |expr| match &expr.kind {
+            ExprKind::Name(name) => names.push(name.as_str()),
+            ExprKind::Var(place) => changed.push(&**place),
+            ExprKind::Call(name, args) if name == "pop" => changed.extend(args),
+            _ => {}
+        });
+    }
+    for place in changed {
+        let mut root = place;
+        while let ExprKind::Index(base, _) | ExprKind::Field(base, _) = &root.kind {
+            root = base;
+        }
+        let ExprKind::Name(name) = &root.kind else { continue };
+        // The indexes of the place itself are worked out before it changes.
+        let mut own = 0;
+        visit(place, &mut |expr| own += usize::from(matches!(&expr.kind, ExprKind::Name(other) if other == name)));
+        if names.iter().filter(|other| **other == name).count() > own {
+            let message = format!("`{name}` changes here, and the same statement uses it again");
+            return Err(Error::new("change-and-use", &place.span, message));
+        }
+    }
+    Ok(())
+}
+
+/// Calls `see` with this expression and everything inside it.
+fn visit<'e>(expr: &'e Expr, see: &mut impl FnMut(&'e Expr)) {
+    see(expr);
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(_) => {}
+        ExprKind::Text(parts) => {
+            for part in parts {
+                if let TextPart::Value(value) = part {
+                    visit(value, see);
+                }
+            }
+        }
+        ExprKind::Negate(a) | ExprKind::Not(a) | ExprKind::Field(a, _) | ExprKind::Named(_, a) | ExprKind::Var(a) => visit(a, see),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
+            visit(a, see);
+            visit(b, see);
+        }
+        ExprKind::Call(_, values) | ExprKind::List(values) => values.iter().for_each(|value| visit(value, see)),
+        ExprKind::If(a, b, c) => [a, b, c].into_iter().for_each(|part| visit(part, see)),
     }
 }
 
@@ -1128,19 +1268,25 @@ fn recurse(i: int) {
     print(len(active))
   }
 }
-let out: [[int]] = []
+var out: [[int]] = []
 for i in 0..4 {
-  let work = [1; i]
+  var work = [1; i]
+  if i > 0 { work[0] = 2 }
   for v in work { print(v) }
-  let grows = [0; i]
+  var grows = [0; i]
   push(grows, i)
   let kept = [0; i]
   if i > 2 { push(out, kept) }
   let other = [true; i]
   let alias = other
+  var again = [0; i]
+  again = [1]
+  var lent = [0; i]
+  change(var lent)
 }
+fn change(var list: [int]) { }
 "#;
     let program = crate::front_end(source).unwrap();
     let counts: Vec<_> = program.functions.iter().map(|f| f.scratch.len()).collect();
-    assert_eq!(counts, [1, 0, 0, 1]);
+    assert_eq!(counts, [1, 0, 0, 0, 1]);
 }

@@ -102,6 +102,8 @@ pub enum ExprKind {
     Field(Box<Expr>, String),
     /// `field: value`, only among the values of a call.
     Named(String, Box<Expr>),
+    /// `var place`, only among the values of a call: the function may change it.
+    Var(Box<Expr>),
     List(Vec<Expr>),
     /// `[value; count]`
     Repeat(Box<Expr>, Box<Expr>),
@@ -139,6 +141,8 @@ pub struct Param {
     pub name: String,
     pub ty: Type,
     pub span: Span,
+    /// Written with `var`: a change reaches the caller's value.
+    pub can_change: bool,
 }
 
 pub struct Function {

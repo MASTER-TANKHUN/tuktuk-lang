@@ -73,10 +73,12 @@ fn execute(file: &str, source: &str, profiling: bool) -> Result<(), Vec<Error>> 
             let jit = start.elapsed();
             profile::start(&program);
             compiled.run();
+            memory::give_back_spares();
             runtime::flush();
             profile::finish(file, &program, &names, check, jit);
         } else {
             compiled.run();
+            memory::give_back_spares();
             runtime::flush();
         }
         runtime::free_written();

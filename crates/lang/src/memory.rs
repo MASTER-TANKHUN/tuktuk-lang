@@ -1,6 +1,7 @@
 //! Memory for lists. Small blocks share 4 KiB pages, and each page holds blocks of one size.
 //! A block that is given back is used again by the next one of its size, and a page that
-//! becomes empty can serve any size. Large blocks come straight from the system.
+//! becomes empty can serve any size. Large blocks come from the system, and the last few given
+//! back wait as spares for a list of the same size class.
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::cell::UnsafeCell;
@@ -38,14 +39,27 @@ struct Pages {
     /// Memory from the system that isn't a page yet.
     chunk: *mut u8,
     left: usize,
+    /// Large blocks given back lately, with their sizes. Windows gives a block from 512 KiB on
+    /// fresh pages each time, so a loop that makes the same list again pays for them every round.
+    spare: [(usize, *mut u8); SPARE],
+    /// The next place in `spare` to fill.
+    turn: usize,
 }
+
+// shortcut: up to SPARE x KEEP bytes (32 MiB) stay held while a program goes on with smaller
+// lists, until it ends. Give them back after a while without use once a server runs for days.
+const SPARE: usize = 8;
+/// Spare blocks from here up to `KEEP`. Smaller ones are quick to get anyway, and larger ones
+/// would hold too much memory nobody uses.
+const BIG: usize = 1 << 19;
+const KEEP: usize = 4 << 20;
 
 thread_local! {
     /// Blocks that nobody gave back yet. Only counted in debug builds, where a program that ends
     /// with any left has found a mistake in `ownership` or `codegen`.
     static LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PAGES: UnsafeCell<Pages> = const {
-        UnsafeCell::new(Pages { open: [null_mut(); SMALL / 8 + 1], empty: null_mut(), chunk: null_mut(), left: 0 })
+        UnsafeCell::new(Pages { open: [null_mut(); SMALL / 8 + 1], empty: null_mut(), chunk: null_mut(), left: 0, spare: [(0, null_mut()); SPARE], turn: 0 })
     };
 }
 
@@ -158,6 +172,15 @@ fn gap(size: usize) -> usize {
     if size >= 1 << 16 { 48 } else { 0 }
 }
 
+/// The size a block really gets. Large ones go up to one of eight sizes between two powers of
+/// two, so that lists of nearly the same length use the same spare blocks, and one that grows a
+/// little stays where it is. The part at the end is never touched, so the system never gives it
+/// memory.
+fn rounded(size: usize) -> usize {
+    let size = size.next_multiple_of(8);
+    if (BIG..=KEEP).contains(&size) { size.next_multiple_of(size.next_power_of_two() / 16) } else { size }
+}
+
 /// SAFETY: as for `Pages`, but with any multiple of 8 for the size.
 impl Pages {
     unsafe fn take_any(&mut self, size: usize) -> *mut u8 {
@@ -174,10 +197,44 @@ impl Pages {
         unsafe {
             if size <= SMALL {
                 self.give_back(block, size);
+            } else if (BIG..=KEEP).contains(&size) {
+                let (had, old) = std::mem::replace(&mut self.spare[self.turn], (size, block));
+                self.turn = (self.turn + 1) % SPARE;
+                if had > 0 {
+                    self.give_back_large(old, had);
+                }
             } else {
-                dealloc(block.sub(gap(size)), Layout::from_size_align_unchecked(size + gap(size), 8));
+                self.give_back_large(block, size);
             }
         }
+    }
+
+    /// A spare block of exactly `size` bytes, or null. When every spare is smaller, the program
+    /// has moved on to larger lists: the spares go back, so that they don't add to its peak memory.
+    unsafe fn spare(&mut self, size: usize) -> *mut u8 {
+        unsafe {
+            if let Some(spare) = self.spare.iter_mut().find(|(had, _)| *had == size) {
+                return std::mem::replace(spare, (0, null_mut())).1;
+            }
+            if self.spare.iter().all(|&(had, _)| had < size) {
+                self.give_back_spares();
+            }
+            null_mut()
+        }
+    }
+
+    unsafe fn give_back_spares(&mut self) {
+        unsafe {
+            for (had, block) in std::mem::replace(&mut self.spare, [(0, null_mut()); SPARE]) {
+                if had > 0 {
+                    self.give_back_large(block, had);
+                }
+            }
+        }
+    }
+
+    unsafe fn give_back_large(&mut self, block: *mut u8, size: usize) {
+        unsafe { dealloc(block.sub(gap(size)), Layout::from_size_align_unchecked(size + gap(size), 8)) }
     }
 }
 
@@ -188,28 +245,41 @@ impl Pages {
 /// `old` came from this function on this thread with `want` equal to `had`, and isn't used
 /// again. `want` is above 0 and at most `isize::MAX - 100`.
 pub unsafe fn resize(old: *mut u8, had: usize, want: usize) -> *mut u8 {
-    let (had, want) = (had.next_multiple_of(8), want.next_multiple_of(8));
+    let used = had.min(want);
+    let (had, want) = (rounded(had), rounded(want));
     if cfg!(debug_assertions) && had == 0 {
         LIVE.set(LIVE.get() + 1);
+    }
+    if had == want {
+        return old;
     }
     // SAFETY: both sizes are multiples of 8, so every layout is valid. Nothing called in here
     // reaches PAGES again.
     unsafe {
         let gap = gap(want);
-        if had > SMALL && want > SMALL && self::gap(had) == gap {
-            let start = realloc(old.sub(gap), Layout::from_size_align_unchecked(had + gap, 8), want + gap);
-            return if start.is_null() { start } else { start.add(gap) };
-        }
         PAGES.with(|pages| {
             let pages = &mut *pages.get();
-            let new = pages.take_any(want);
+            let spare = if want > SMALL { pages.spare(want) } else { null_mut() };
+            // A spare block is already in memory, so copying to it is quicker than growing.
+            if spare.is_null() && had > SMALL && want > SMALL && self::gap(had) == gap {
+                let start = realloc(old.sub(gap), Layout::from_size_align_unchecked(had + gap, 8), want + gap);
+                return if start.is_null() { start } else { start.add(gap) };
+            }
+            let new = if spare.is_null() { pages.take_any(want) } else { spare };
             if had > 0 && !new.is_null() {
-                new.copy_from_nonoverlapping(old, had.min(want));
+                new.copy_from_nonoverlapping(old, used);
                 pages.give_back_any(old, had);
             }
             new
         })
     }
+}
+
+/// Gives the spare blocks back to the system, for when the program has ended and what comes
+/// after it shouldn't add to its memory.
+pub fn give_back_spares() {
+    // SAFETY: the spares came from this thread's `Pages`, and nothing else is using it.
+    PAGES.with(|pages| unsafe { (*pages.get()).give_back_spares() });
 }
 
 /// Gives back a block of `had` bytes.
@@ -218,7 +288,7 @@ pub unsafe fn resize(old: *mut u8, had: usize, want: usize) -> *mut u8 {
 /// `old` came from `resize` on this thread with `want` equal to `had`, and isn't used again.
 /// `had` is above 0.
 pub unsafe fn release(old: *mut u8, had: usize) {
-    let had = had.next_multiple_of(8);
+    let had = rounded(had);
     // SAFETY: as in `resize`.
     unsafe {
         if cfg!(debug_assertions) {
@@ -252,8 +322,12 @@ mod tests {
         };
         let holds = |at: *mut u8, size: usize, mark: u8| unsafe { std::slice::from_raw_parts(at, size).iter().all(|&b| b == mark) };
         for round in 0..60_000 {
-            // Most are small. A few are around the size where the gap starts.
-            let limit = if round % 64 == 0 { 140_000 } else { [24, SMALL + 20, 3000][random(3)] };
+            // Most are small. A few are around the size where the gap starts, or kept as spares.
+            let limit = match round % 64 {
+                0 if round % 256 == 0 => 3 * BIG + KEEP,
+                0 => 140_000,
+                _ => [24, SMALL + 20, 3000][random(3)],
+            };
             let want = 1 + random(limit);
             // Grow to thousands of blocks, so that pages fill up, and then replace them.
             let old = if live.len() < 4000 { None } else { Some(live.swap_remove(random(4000))) };
@@ -287,5 +361,24 @@ mod tests {
         // The same memory now holds another size.
         (0..100).for_each(|_| _ = small(200));
         assert_eq!(pages_left(), left, "empty pages serve every size");
+    }
+
+    #[test]
+    fn large_blocks_wait_as_spares_until_larger_ones_come() {
+        let sizes = || PAGES.with(|pages| unsafe { (*pages.get()).spare.iter().map(|s| s.0).filter(|&s| s > 0).collect::<Vec<_>>() });
+        let spares = || sizes().len();
+        let a = unsafe { resize(null_mut(), 0, BIG + 100) };
+        unsafe { release(a, BIG + 100) };
+        assert_eq!(sizes(), [BIG + BIG / 8], "kept with the size it really has");
+        let b = unsafe { resize(null_mut(), 0, BIG + 5000) };
+        assert_eq!(a, b, "a list of nearly the same length takes the spare");
+        assert_eq!(spares(), 0);
+        let c = unsafe { resize(b, BIG + 5000, BIG + 9000) };
+        assert_eq!(b, c, "growing inside its size class doesn't move");
+        unsafe { release(c, BIG + 9000) };
+        let d = unsafe { resize(null_mut(), 0, 2 * KEEP) };
+        assert_eq!(spares(), 0, "a larger list than every spare sends them back");
+        unsafe { release(d, 2 * KEEP) };
+        assert_eq!(spares(), 0, "blocks above KEEP aren't kept");
     }
 }

@@ -442,27 +442,42 @@ impl Generator<'_> {
         let [TStmt::SetItem { list, index, field: None, op: Some(op @ (Op::Add | Op::Sub)), value, .. }] = body else {
             return None;
         };
-        let TKind::Local(dst) = list.kind else { return None };
+        let dst = fixed_row(list, j)?;
         let TKind::Binary(Op::Mul, factor, source) = &value.kind else { return None };
         if value.ty != Type::Float || !matches!(factor.kind, TKind::Float(_) | TKind::Local(_)) {
             return None;
         }
         let TKind::Index(array, subscript) = &source.kind else { return None };
-        let TKind::Local(src) = array.kind else { return None };
+        let src = fixed_row(array, j)?;
         let a = row_base(index, j)?;
         let b = row_base(subscript, j)?;
         let slow = self.b.create_block();
         let done = self.b.create_block();
         let a = self.row_offset(a, slow);
         let b = self.row_offset(b, slow);
-        let dst = self.b.use_var(self.var(dst));
-        let src = self.b.use_var(self.var(src));
+        let dst = self.load_row(dst, slow);
+        let src = self.load_row(src, slow);
         let factor = self.expr(factor);
         let sub = self.int(i64::from(*op == Op::Sub));
         let ok = self.call_runtime("update_row", &[dst, src, a, b, from, to, factor, sub]).expect("returns a flag");
         self.b.ins().brif(ok, done, &[], slow, &[]);
         self.b.switch_to_block(slow);
         Some(done)
+    }
+
+    /// A row outside the list leaves it to the slow loop, which reports the line.
+    fn load_row(&mut self, (local, row): (usize, Option<&TExpr>), slow: Block) -> Value {
+        let list = self.b.use_var(self.var(local));
+        let Some(row) = row else { return list };
+        let row = self.expr(row);
+        let len = self.header(list, runtime::LEN);
+        let outside = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, row, len);
+        let next = self.b.create_block();
+        self.b.ins().brif(outside, slow, &[], next, &[]);
+        self.b.switch_to_block(next);
+        let ty = Type::List(Box::new(Type::Float));
+        let address = self.unchecked_address(list, row, &ty);
+        self.load_item(address, &ty)
     }
 
     fn row_offset(&mut self, base: Option<&TExpr>, slow: Block) -> Value {
@@ -1633,6 +1648,20 @@ fn same(a: &TExpr, b: &TExpr) -> bool {
 
 // None as the inner value represents a zero offset. The induction variable
 // cannot appear in a hoisted operand, even under another multiplication.
+/// A list of floats that stays the same through the loop: a variable, or `m[row]` of one.
+/// Rows of a list of lists are never in the same memory, so the runtime's check still holds.
+fn fixed_row(list: &TExpr, j: usize) -> Option<(usize, Option<&TExpr>)> {
+    match &list.kind {
+        TKind::Local(x) => Some((*x, None)),
+        TKind::Index(outer, row) => match (&outer.kind, &row.kind) {
+            (TKind::Local(x), TKind::Int(_)) => Some((*x, Some(row))),
+            (TKind::Local(x), TKind::Local(r)) if *r != j => Some((*x, Some(row))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn row_base(index: &TExpr, j: usize) -> Option<Option<&TExpr>> {
     let is_index = |v: &TExpr| matches!(v.kind, TKind::Local(x) if x == j);
     let fixed = |v: &TExpr| matches!(v.kind, TKind::Int(_)) || matches!(v.kind, TKind::Local(x) if x != j);

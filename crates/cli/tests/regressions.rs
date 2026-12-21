@@ -234,6 +234,21 @@ print(d[1])"#, "54.0\n-30.0\n-28.5");
 }
 
 #[test]
+fn row_loops_take_one_row_of_a_list_of_lists() {
+    let rows = "var m = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]\nlet r = 2\nlet bad = -1";
+    // Another row, the same row with overlap (one item after another), and a row that moves with j.
+    prints("rows", &format!("{rows}
+for j in 1..4 {{ m[r][j] -= 2.0 * m[0][j] }}
+for j in 0..3 {{ m[1][1 + j] += 1.0 * m[1][j] }}
+for j in 0..3 {{ m[j][j] -= 1.0 * m[2][j] }}
+for k in 0..3 {{ m[k][k] += 0.5 * m[1][k] }}
+for j in 0..0 {{ m[bad][j] -= 1.0 * m[0][j] }}
+print(m)"), "[[-5.5, 2.0, 3.0, 4.0], [5.0, 7.5, 18.0, 26.0], [9.0, 6.0, 9.0, 4.0]]");
+    mistakes("row-outside", &format!("{rows}\nfor j in 0..2 {{ m[0][j] += 1.0 * m[bad][j] }}"), &["index-out-of-range 4"]);
+    mistakes("row-dst-outside", &format!("{rows}\nfor j in 0..2 {{ m[3][j] += 1.0 * m[0][j] }}"), &["index-out-of-range 4"]);
+}
+
+#[test]
 fn adjacent_updates_preserve_failures_and_effects() {
     prints("adjacent", "var x = 1_000\nx = x + x * 2\nx /= 3\nprint(x)\nx += 2\nprint(x)", "1000\n1002");
     prints("called", "fn f() -> int { print(7); return 2 }\nvar a = 1\na = f()\na += 1\nprint(a)", "7\n3");

@@ -399,3 +399,41 @@ fn invalid_list_sizes_stop_at_the_original_line() {
     mistakes("oversize-list", "let a = [0; 9223372036854775807]\nprint(len(a))", &["bad-list-size 1"]);
     mistakes("oversize-loop", "for i in 0..2 {\nlet a = [0; i * 9223372036854775807]\nprint(len(a))\n}", &["bad-list-size 2"]);
 }
+
+#[test]
+fn a_replaced_list_stays_while_the_new_one_reads_it() {
+    prints("replaced", r#"
+fn twice(l: [int]) -> [int] { var out: [int] = []; for x in l { push(out, 2 * x) }; return out }
+fn wrap(l: [int]) -> [[int]] { return [l, twice(l)] }
+fn again(var l: [int], other: [int]) { l = twice(other); l = [l[1], len(l)]; push(l, 7) }
+var a = [1, 2, 3]
+let b = [5, 6]
+a = twice(b)
+print(a)
+a = twice(a)
+print(a)
+a = [a[1], a[0], len(a)]
+print(a)
+a = [len(a) + a[0]; len(a) - 1]
+print(a)
+let name = a
+a = [name[0] + 1; len(name) + 1]
+print(a)
+var rows = wrap(a)
+let part = rows[1]
+rows = wrap(part)
+print(rows)
+rows = if len(rows) == 2 { [rows[1]] } else { wrap(b) }
+print(rows)
+again(var a, b)
+print(a)
+for i in 0..4 {
+  if i == 2 { a = [] } else { a = twice(a) }
+  push(a, i)
+}
+print(a)
+var big = [3; 600_000]
+big = [big[599_999]; 2]
+big = twice(big)
+print(big)"#, "[10, 12]\n[20, 24]\n[24, 20, 2]\n[27, 27]\n[28, 28, 28]\n[[56, 56, 56], [112, 112, 112]]\n[[112, 112, 112]]\n[12, 2, 7]\n[4, 3]\n[6, 6]");
+}

@@ -52,7 +52,7 @@ const SPARE: usize = 8;
 /// Spare blocks from here up to `KEEP`. Smaller ones are quick to get anyway, and larger ones
 /// would hold too much memory nobody uses.
 const BIG: usize = 1 << 19;
-const KEEP: usize = 4 << 20;
+pub const KEEP: usize = 4 << 20;
 
 thread_local! {
     /// Blocks that nobody gave back yet. Only counted in debug builds, where a program that ends

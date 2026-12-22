@@ -53,6 +53,9 @@ pub enum TStmt {
     Continue,
     /// Added by `ownership`: nothing needs what this variable owns any more.
     Drop(usize),
+    /// The variable is about to get another list, which isn't made from this one. Only `ownership`
+    /// adds these.
+    Empty(usize),
 }
 
 pub struct TExpr {
@@ -998,7 +1001,7 @@ impl TStmt {
             TStmt::ForRange { from, to, step, body, .. } => ([from, to].into_iter().chain(step).collect(), vec![body]),
             TStmt::ForEach { list, body, .. } => (vec![list], vec![body]),
             TStmt::Return(value) => (value.iter().collect(), vec![]),
-            TStmt::Break | TStmt::Continue | TStmt::Drop(_) => (vec![], vec![]),
+            TStmt::Break | TStmt::Continue | TStmt::Drop(_) | TStmt::Empty(_) => (vec![], vec![]),
         }
     }
 }

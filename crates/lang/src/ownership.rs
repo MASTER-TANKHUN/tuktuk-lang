@@ -39,8 +39,8 @@ pub fn settle(function: &mut TFunction, structs: &[TStruct]) {
     pass.live = pass.returned.clone();
     pass.deciding = false;
     pass.block(&mut function.body);
-    function.moved = std::mem::take(&mut pass.moved);
     pass.drop_early(&mut function.body);
+    function.moved = pass.moved;
 }
 
 /// A list with `var` can be passed as it is, without a way back to the caller, when the function
@@ -125,6 +125,16 @@ pub fn is_place(expr: &TExpr) -> bool {
         TKind::If(_, then, otherwise) => is_place(then) && is_place(otherwise),
         _ => false,
     }
+}
+
+/// A list of ints, floats or bools, which can be written over without a look at what was there.
+pub fn is_plain_list(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) if matches!(**item, Type::Int | Type::Float | Type::Bool))
+}
+
+/// `[]`, `[1, 2]` or `[0; n]` with plain items. It can go where the variable's last list was.
+pub fn makes_plain_list(value: &TExpr) -> bool {
+    is_plain_list(&value.ty) && matches!(value.kind, TKind::List(_) | TKind::Repeat(..))
 }
 
 type Locals = HashSet<usize>;
@@ -234,9 +244,11 @@ impl Pass<'_> {
     }
 
     /// Ends each list and text after the last statement that uses it, instead of with its block. A
-    /// program that works in steps then needs the memory of one step at a time.
-    fn drop_early(&self, body: &mut Vec<TStmt>) {
+    /// program that works in steps then needs the memory of one step at a time. A list that gets
+    /// replaced ends before the new one is made, unless that one is made from it.
+    fn drop_early(&mut self, body: &mut Vec<TStmt>) {
         let mut last = HashMap::new();
+        let mut ends = Vec::new();
         for (i, stmt) in body.iter_mut().enumerate() {
             let mut used = Locals::new();
             mentions(stmt, &mut used);
@@ -249,16 +261,25 @@ impl Pass<'_> {
                     self.drop_early(otherwise);
                 }
                 TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::ForEach { body, .. } => self.drop_early(body),
+                TStmt::Set(local, value) if matches!(value.ty, Type::List(_)) && !makes_plain_list(value) => {
+                    let (mut used, mut needed) = (Locals::new(), false);
+                    uses(value, &mut used);
+                    used.into_iter().for_each(|other| self.owners(other, &mut |owner| needed |= owner == *local));
+                    if !needed {
+                        self.moved.insert(*local);
+                        ends.push((i, TStmt::Empty(*local)));
+                    }
+                }
                 _ => {}
             }
         }
         let end = body.len();
         let here = body.iter().filter_map(|stmt| if let TStmt::Let(local, value) = stmt { Some((*local, &value.ty)) } else { None });
         let owning = here.filter(|(local, ty)| self.owns(ty) && !self.sources.contains_key(local));
-        let mut drops: Vec<(usize, usize)> = owning.map(|(local, _)| (last[&local] + 1, local)).filter(|(at, _)| *at < end).collect();
-        drops.sort_unstable();
-        for (at, local) in drops.into_iter().rev() {
-            body.insert(at, TStmt::Drop(local));
+        ends.extend(owning.map(|(local, _)| (last[&local] + 1, TStmt::Drop(local))).filter(|(at, _)| *at < end));
+        ends.sort_by_key(|(at, _)| *at);
+        for (at, stmt) in ends.into_iter().rev() {
+            body.insert(at, stmt);
         }
     }
 
@@ -332,7 +353,7 @@ impl Pass<'_> {
             }
             TStmt::Break => self.live = self.loops.last().expect("the checker requires a loop").1.clone(),
             TStmt::Continue => self.live = self.loops.last().expect("the checker requires a loop").0.clone(),
-            TStmt::Drop(_) => unreachable!("only this pass adds them, at the end"),
+            TStmt::Drop(_) | TStmt::Empty(_) => unreachable!("only this pass adds them, at the end"),
         }
     }
 

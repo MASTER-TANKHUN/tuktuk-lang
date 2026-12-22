@@ -2,7 +2,7 @@
 
 use crate::ast::{Op, Type};
 use crate::checker::{Builtin, TExpr, TFunction, TKind, TProgram, TStmt, TStruct};
-use crate::ownership::{is_place, owns};
+use crate::ownership::{is_place, makes_plain_list, owns};
 use crate::runtime::{self, Failure};
 use cranelift::codegen::ir::{AliasRegion, AliasRegionData, BlockArg, MemFlagsData};
 use cranelift::codegen::inline::{Inline, InlineCommand};
@@ -47,7 +47,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 20] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 21] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
@@ -64,6 +64,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         ("new_copies", runtime::new_copies as *const u8, &[i, i, i, i], Some(i)),
         ("copy_list", runtime::copy_list as *const u8, &[i, i, i], Some(i)),
         ("free_list", runtime::free_list as *const u8, &[i, i], None),
+        ("trim_list", runtime::trim_list as *const u8, &[i, i], Some(i)),
         ("free_nested", runtime::free_nested as *const u8, &[i, i], None),
         ("push_row", runtime::push_row as *const u8, &[i, i, i, i], Some(i)),
         ("update_row", runtime::update_row as *const u8, &[i, i, i, i, i, i, types::F64, i], Some(i)),
@@ -503,7 +504,13 @@ impl Generator<'_> {
             TStmt::Let(local, value) if self.kept.contains(local) => {
                 let var = self.var(*local);
                 let old = self.b.use_var(var);
-                let new = self.plain_list(value, old);
+                let new = self.plain_list(value, old, false);
+                self.b.def_var(var, new);
+            }
+            TStmt::Set(local, value) if makes_plain_list(value) => {
+                let var = self.var(*local);
+                let old = self.b.use_var(var);
+                let new = self.plain_list(value, old, true);
                 self.b.def_var(var, new);
             }
             TStmt::Let(local, value) | TStmt::Set(local, value) => {
@@ -742,6 +749,13 @@ impl Generator<'_> {
                     self.free(&values, &ty, may_be_gone);
                 }
             }
+            TStmt::Empty(local) => {
+                let var = self.var(*local);
+                let old = self.b.use_var(var);
+                self.free(&[old], &self.locals[*local], true);
+                let gone = self.int(0);
+                self.b.def_var(var, gone);
+            }
             TStmt::Break | TStmt::Continue => {
                 let (next, after, outside) = *self.loops.last().expect("the checker requires a loop");
                 self.free_owned(outside);
@@ -786,11 +800,11 @@ impl Generator<'_> {
     fn keep_lists(&mut self, body: &[TStmt]) {
         for stmt in body {
             match stmt {
-                TStmt::Let(local, TExpr { ty, kind: TKind::List(_) | TKind::Repeat(..), .. }) if is_plain_list(ty) => {
+                TStmt::Let(local, value) if makes_plain_list(value) => {
                     let none = self.int(0);
                     self.b.def_var(self.var(*local), none);
                     self.kept.insert(*local);
-                    let kept = Owned { vars: self.vars[*local].clone(), ty: ty.clone(), may_be_gone: true };
+                    let kept = Owned { vars: self.vars[*local].clone(), ty: value.ty.clone(), may_be_gone: true };
                     self.owned.last_mut().expect("there is always an open block").push(kept);
                 }
                 TStmt::If(_, then, otherwise) => {
@@ -1364,7 +1378,7 @@ impl Generator<'_> {
             }
             TKind::List(_) | TKind::Repeat(..) => {
                 let new = self.int(0);
-                self.plain_list(expr, new)
+                self.plain_list(expr, new, false)
             }
             TKind::If(condition, then, otherwise) => {
                 if let Some(value) = self.select(condition, then, otherwise) {
@@ -1384,21 +1398,32 @@ impl Generator<'_> {
         })
     }
 
-    /// A list whose items take one machine value each. `old` is a list to use again, or 0.
-    fn plain_list(&mut self, expr: &TExpr, old: Value) -> Value {
+    /// A list whose items take one machine value each. `old` is a list to use again, or 0. With
+    /// `trim` it goes if it is large.
+    fn plain_list(&mut self, expr: &TExpr, old: Value, trim: bool) -> Value {
         let bytes = self.item_type(expr) == Type::Bool;
         let make = if bytes { "new_bytes" } else { "new_list" };
         let line = self.int(expr.line.into());
+        // Only after the items: they may read the old list.
+        let trimmed = |g: &mut Self| {
+            if !trim {
+                return old;
+            }
+            let size = g.int(if bytes { 1 } else { 8 });
+            g.call_runtime("trim_list", &[old, size]).expect("returns a list or 0")
+        };
         match &expr.kind {
             TKind::Repeat(value, count) => {
                 let fill = self.bits(value);
                 let count = self.expr(count);
+                let old = trimmed(self);
                 self.call_runtime(make, &[old, count, fill, line]).expect("returns a list")
             }
             TKind::List(values) => {
                 let (len, zero) = (self.int(values.len() as i64), self.int(0));
                 // The items run first: they may be calls that take a while or stop the program.
                 let values: Vec<Value> = values.iter().map(|value| self.expr(value)).collect();
+                let old = trimmed(self);
                 let list = self.call_runtime(make, &[old, len, zero, line]).expect("returns a list");
                 for (i, value) in values.into_iter().enumerate() {
                     let flags = MemFlagsData::trusted().with_alias_region(Some(self.items));
@@ -1625,11 +1650,6 @@ impl Generator<'_> {
             }
         }
     }
-}
-
-/// A list of ints, floats or bools, which can be written over without a look at what was there.
-fn is_plain_list(ty: &Type) -> bool {
-    matches!(ty, Type::List(item) if matches!(**item, Type::Int | Type::Float | Type::Bool))
 }
 
 /// The same calculation, written the same way. Only kinds that give the same value each time and

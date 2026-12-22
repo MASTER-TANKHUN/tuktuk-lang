@@ -598,6 +598,17 @@ pub extern "C" fn free_list(list: i64, size: i64) {
     unsafe { List::from(list).free(size as usize) }
 }
 
+/// A list that gets new items can stay where it is, unless it holds more memory than a spare block
+/// may. Then it is freed, and this gives 0.
+pub extern "C" fn trim_list(list: i64, size: i64) -> i64 {
+    // SAFETY: as in `free_list`, and `new_list` takes over a list that stays.
+    if list == 0 || unsafe { List::from(list).capacity() } * size as usize <= memory::KEEP {
+        return list;
+    }
+    free_list(list, size);
+    0
+}
+
 /// Frees a list and everything inside it, one list after another rather than each inside the last,
 /// because they can be nested without end.
 pub extern "C" fn free_nested(list: i64, tag: i64) {

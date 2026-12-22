@@ -187,48 +187,36 @@ fn jam_max(jams: [Jam], node: int, l: int, r: int, from: int, to: int) -> int {
 
 # ---- 5. เส้นทางที่วิ่งซ้ำ
 
+# เรียง items ตาม rank โดยตัวที่เท่ากันอยู่ลำดับเดิม
+fn sort_by_rank(items: [int], rank: [int], kinds: int) -> [int] {
+  var start = [0; kinds + 1]
+  for r in rank { start[r + 1] += 1 }
+  for i in 1..kinds { start[i] += start[i - 1] }
+  var sorted = [0; len(items)]
+  for item in items {
+    sorted[start[rank[item]]] = item
+    start[rank[item]] += 1
+  }
+  return sorted
+}
+
 fn suffix_array(s: [int], letters: int) -> [int] {
   let n = len(s)
-  var sorted = [0; n]
-  var count = [0; max(letters, n) + 1]
-  var rank = [0; n]
-  var second = [0; n]
+  var rank = s
   var kinds = letters
-
-  for i in 0..n {
-    rank[i] = s[i]
-    count[s[i]] += 1
-  }
-  for i in 1..kinds { count[i] += count[i - 1] }
-  for i in reverse 0..n {
-    count[rank[i]] -= 1
-    sorted[count[rank[i]]] = i
-  }
-
+  var order: [int] = []
+  for i in 0..n { push(order, i) }
+  var sorted = sort_by_rank(order, rank, kinds)
   var width = 1
   while width < n {
-    var p = 0
-    for i in n - width..n {
-      second[p] = i
-      p += 1
-    }
-    for i in 0..n {
-      if sorted[i] >= width {
-        second[p] = sorted[i] - width
-        p += 1
-      }
-    }
-    for i in 0..kinds { count[i] = 0 }
-    for i in 0..n { count[rank[i]] += 1 }
-    for i in 1..kinds { count[i] += count[i - 1] }
-    for back in reverse 0..n {
-      let i = second[back]
-      count[rank[i]] -= 1
-      sorted[count[rank[i]]] = i
-    }
+    order = []
+    for i in n - width..n { push(order, i) }
+    for i in sorted { if i >= width { push(order, i - width) } }
+    sorted = sort_by_rank(order, rank, kinds)
 
+    # ทุกช่องของ rank จะถูกเขียนใหม่ จึงใช้ลิสต์ของ order ซ้ำได้ ไม่ต้องคัดลอก
     let old = rank
-    rank = second
+    rank = order
     rank[sorted[0]] = 0
     kinds = 1
     for i in 1..n {
@@ -240,7 +228,7 @@ fn suffix_array(s: [int], letters: int) -> [int] {
       rank[b] = kinds - 1
     }
     if kinds == n { break }
-    second = old
+    order = old
     width *= 2
   }
   return sorted
@@ -260,48 +248,42 @@ fn longest_repeat(s: [int], sorted: [int]) -> int {
     let j = sorted[rank[i] - 1]
     while i + same < n and j + same < n and s[i + same] == s[j + same] { same += 1 }
     longest = max(longest, same)
-    if same > 0 { same -= 1 }
+    same = max(same - 1, 0)
   }
   return longest
 }
 
-# ---- 6. จำนวนแบบของค่าโดยสาร (คำตอบเป็นเศษจากการหารด้วย 998244353)
+# ---- 6. จำนวนแบบของค่าโดยสาร (คำตอบเป็นเศษจากการหารด้วย prime)
 
 fn power(base: int, times: int) -> int {
-  var result = 1
-  var b = base
-  var t = times
-  while t > 0 {
-    if t % 2 == 1 { result = result * b % prime }
-    b = b * b % prime
-    t /= 2
-  }
-  return result
+  if times == 0 { return 1 }
+  let rest = power(base * base % prime, times / 2)
+  return if times % 2 == 1 { rest * base % prime } else { rest }
 }
 
 fn transform(var a: [int], backwards: bool) {
   let n = len(a)
-  var flip = [0; n]
+  var other = [0; n]
   for i in 1..n {
-    flip[i] = flip[i / 2] / 2 + i % 2 * (n / 2)
-    if i < flip[i] { swap(a, i, flip[i]) }
+    other[i] = other[i / 2] / 2 + i % 2 * (n / 2)
+    if i < other[i] { swap(a, i, other[i]) }
   }
-  var size = 2
-  while size <= n {
-    var root = power(3, (prime - 1) / size)
-    if backwards { root = power(root, prime - 2) }
-    let half = size / 2
-    for start in 0..n step size {
+  var half = 1
+  while half < n {
+    let turn = power(3, (prime - 1) / (2 * half))
+    let root = if backwards { power(turn, prime - 2) } else { turn }
+    for start in 0..n step 2 * half {
       var w = 1
       for j in start..start + half {
-        let u = a[j]
         let v = a[j + half] * w % prime
-        a[j] = if u + v >= prime { u + v - prime } else { u + v }
-        a[j + half] = if u - v < 0 { u - v + prime } else { u - v }
+        let sum = a[j] + v
+        let difference = a[j] - v
+        a[j] = if sum >= prime { sum - prime } else { sum }
+        a[j + half] = if difference < 0 { difference + prime } else { difference }
         w = w * root % prime
       }
     }
-    size *= 2
+    half *= 2
   }
   if backwards {
     let scale = power(n, prime - 2)
@@ -311,24 +293,25 @@ fn transform(var a: [int], backwards: bool) {
 
 # ---- 7. สมดุลราคา
 
-fn solve(n: int, var m: [float], var b: [float]) {
+fn solve(var m: [[float]], var b: [float]) {
+  let n = len(b)
   for column in 0..n {
     var pivot = column
     for row in column + 1..n {
-      if abs(m[row * n + column]) > abs(m[pivot * n + column]) { pivot = row }
+      if abs(m[row][column]) > abs(m[pivot][column]) { pivot = row }
     }
-    for j in 0..n { swap(m, column * n + j, pivot * n + j) }
+    swap(m, column, pivot)
     swap(b, column, pivot)
     for row in column + 1..n {
-      let f = m[row * n + column] / m[column * n + column]
-      for j in column..n { m[row * n + j] -= f * m[column * n + j] }
+      let f = m[row][column] / m[column][column]
+      for j in column..n { m[row][j] -= f * m[column][j] }
       b[row] -= f * b[column]
     }
   }
   for row in reverse 0..n {
     var sum = b[row]
-    for j in row + 1..n { sum -= m[row * n + j] * b[j] }
-    b[row] = sum / m[row * n + row]
+    for j in row + 1..n { sum -= m[row][j] * b[j] }
+    b[row] = sum / m[row][row]
   }
 }
 
@@ -425,13 +408,13 @@ print("6 fares {mixed} {ways[fares - 1] == by_hand}")
 lap(6, var t)
 
 let zones = 250
-var m = [0.0; zones * zones]
+var m = [[0.0; zones]; zones]
 var prices = [0.0; zones]
 for i in 0..zones {
-  for j in 0..zones { m[i * zones + j] = float(random(var seed, 2000) - 1000) / 100 }
+  for j in 0..zones { m[i][j] = float(random(var seed, 2000) - 1000) / 100 }
   prices[i] = float(random(var seed, 2000) - 1000)
 }
-solve(zones, var m, var prices)
+solve(var m, var prices)
 var sum = 0.0
 for x in prices { sum += x * x }
 print("7 prices {int(sum * 1000)}")

@@ -1,4 +1,4 @@
-# The same program as city.tuk, step by step.
+# The same algorithms as city.tuk. Parts 5 and 7 lay out their memory by hand.
 import sys
 import time
 

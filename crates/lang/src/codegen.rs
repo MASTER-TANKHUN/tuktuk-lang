@@ -138,6 +138,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             moved: &function.moved,
             owned: Vec::new(),
             kept: HashSet::new(),
+            rows: Vec::new(),
             headers,
             items,
         };
@@ -262,6 +263,9 @@ struct Generator<'a> {
     owned: Vec<Vec<Owned>>,
     /// Variables in a loop whose next list goes where the one from the round before was.
     kept: HashSet<usize>,
+    /// Lists in a list that stay where they are through the loops around this point, each with its
+    /// address, or 0 when there is no such row.
+    rows: Vec<(Row, Value)>,
     /// Where `continue` and `break` go, and how many blocks were open around the loop, innermost
     /// last.
     loops: Vec<(Block, Block, usize)>,
@@ -269,6 +273,52 @@ struct Generator<'a> {
     /// registers while a loop fills a list.
     headers: AliasRegion,
     items: AliasRegion,
+}
+
+/// `list[index]` that gives a list, with a variable or a number for the index.
+#[derive(Clone, Copy, PartialEq)]
+struct Row {
+    list: usize,
+    index: Option<usize>,
+    /// Only when there is no variable, otherwise 0.
+    number: i64,
+}
+
+impl Row {
+    fn of(expr: &TExpr) -> Option<Row> {
+        let (TKind::Index(list, index), Type::List(_)) = (&expr.kind, &expr.ty) else { return None };
+        let TKind::Local(list) = list.kind else { return None };
+        match index.kind {
+            TKind::Local(index) => Some(Row { list, index: Some(index), number: 0 }),
+            TKind::Int(number) => Some(Row { list, index: None, number }),
+            _ => None,
+        }
+    }
+}
+
+/// The rows that a statement reads, and every variable in it that gets another value, or whose
+/// inner lists may get another place.
+fn find_rows(stmt: &TStmt, structs: &[TStruct], rows: &mut Vec<Row>, changed: &mut HashSet<usize>) {
+    let mut places = Vec::new();
+    match stmt {
+        TStmt::Let(local, _) | TStmt::Set(local, _) | TStmt::SetField { local, .. } | TStmt::ForRange { local, .. } | TStmt::ForEach { local, .. } => {
+            changed.insert(*local);
+        }
+        TStmt::SetItem { list, value, .. } if owns(&value.ty, structs) => places.push(list),
+        _ => {}
+    }
+    let (parts, bodies) = stmt.parts();
+    for part in parts {
+        part.visit(&mut |expr| match &expr.kind {
+            TKind::Var(place) | TKind::Move(place) => places.push(place),
+            TKind::Builtin(Builtin::Push | Builtin::Pop | Builtin::Swap, args) => places.push(&args[0]),
+            _ => rows.extend(Row::of(expr).filter(|row| !rows.contains(row))),
+        });
+    }
+    let mut roots = Vec::new();
+    places.into_iter().for_each(|place| place.roots(&mut roots));
+    changed.extend(roots);
+    bodies.into_iter().flatten().for_each(|stmt| find_rows(stmt, structs, rows, changed));
 }
 
 impl Generator<'_> {
@@ -325,7 +375,10 @@ impl Generator<'_> {
     /// Whether the end can be reached.
     fn statements(&mut self, body: &[TStmt]) -> bool {
         for stmt in body {
+            let known = self.rows.len();
+            self.load_rows(stmt);
             self.statement(stmt);
+            self.rows.truncate(known);
             // Nothing after these can run.
             if matches!(stmt, TStmt::Return(_) | TStmt::Break | TStmt::Continue) {
                 return false;
@@ -443,21 +496,27 @@ impl Generator<'_> {
         let [TStmt::SetItem { list, index, field: None, op: Some(op @ (Op::Add | Op::Sub)), value, .. }] = body else {
             return None;
         };
-        let dst = fixed_row(list, j)?;
+        let dst = self.fixed_list(list)?;
         let TKind::Binary(Op::Mul, factor, source) = &value.kind else { return None };
         if value.ty != Type::Float || !matches!(factor.kind, TKind::Float(_) | TKind::Local(_)) {
             return None;
         }
         let TKind::Index(array, subscript) = &source.kind else { return None };
-        let src = fixed_row(array, j)?;
+        let src = self.fixed_list(array)?;
         let a = row_base(index, j)?;
         let b = row_base(subscript, j)?;
         let slow = self.b.create_block();
         let done = self.b.create_block();
         let a = self.row_offset(a, slow);
         let b = self.row_offset(b, slow);
-        let dst = self.load_row(dst, slow);
-        let src = self.load_row(src, slow);
+        for (list, address) in [(list, dst), (array, src)] {
+            // A row that isn't there leaves it to the slow loop, which reports the line.
+            if matches!(list.kind, TKind::Index(..)) {
+                let next = self.b.create_block();
+                self.b.ins().brif(address, next, &[], slow, &[]);
+                self.b.switch_to_block(next);
+            }
+        }
         let factor = self.expr(factor);
         let sub = self.int(i64::from(*op == Op::Sub));
         let ok = self.call_runtime("update_row", &[dst, src, a, b, from, to, factor, sub]).expect("returns a flag");
@@ -466,19 +525,50 @@ impl Generator<'_> {
         Some(done)
     }
 
-    /// A row outside the list leaves it to the slow loop, which reports the line.
-    fn load_row(&mut self, (local, row): (usize, Option<&TExpr>), slow: Block) -> Value {
-        let list = self.b.use_var(self.var(local));
-        let Some(row) = row else { return list };
-        let row = self.expr(row);
-        let len = self.header(list, runtime::LEN);
-        let outside = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, row, len);
-        let next = self.b.create_block();
-        self.b.ins().brif(outside, slow, &[], next, &[]);
-        self.b.switch_to_block(next);
-        let ty = Type::List(Box::new(Type::Float));
-        let address = self.unchecked_address(list, row, &ty);
-        self.load_item(address, &ty)
+    /// Reads where the rows are that stay the same through a loop, once before it. A row that isn't
+    /// there is no mistake yet: the loop may never get to it.
+    fn load_rows(&mut self, stmt: &TStmt) {
+        if !matches!(stmt, TStmt::While(..) | TStmt::ForRange { .. } | TStmt::ForEach { .. }) {
+            return;
+        }
+        let (mut rows, mut changed) = (Vec::new(), HashSet::new());
+        find_rows(stmt, self.shapes, &mut rows, &mut changed);
+        for row in rows {
+            let fixed = !changed.contains(&row.list) && row.index.is_none_or(|index| !changed.contains(&index));
+            if !fixed || self.rows.iter().any(|(known, _)| *known == row) {
+                continue;
+            }
+            let list = self.b.use_var(self.var(row.list));
+            let index = match row.index {
+                Some(index) => self.b.use_var(self.var(index)),
+                None => self.int(row.number),
+            };
+            let [inside, done] = [(); 2].map(|()| self.b.create_block());
+            let address = self.b.append_block_param(done, types::I64);
+            let len = self.header(list, runtime::LEN);
+            let is_inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+            let none = self.int(0);
+            self.b.ins().brif(is_inside, inside, &[], done, &[BlockArg::Value(none)]);
+            self.b.switch_to_block(inside);
+            let place = self.unchecked_address(list, index, &Type::List(Box::new(Type::Int)));
+            let found = self.load_item(place, &Type::Int);
+            self.b.ins().jump(done, &[BlockArg::Value(found)]);
+            self.b.switch_to_block(done);
+            self.rows.push((row, address));
+        }
+    }
+
+    /// The address of a list that stays where it is through the loop: a variable, or `m[row]` of one.
+    fn fixed_list(&mut self, list: &TExpr) -> Option<Value> {
+        match list.kind {
+            TKind::Local(local) => Some(self.b.use_var(self.var(local))),
+            _ => self.known_row(list),
+        }
+    }
+
+    fn known_row(&self, expr: &TExpr) -> Option<Value> {
+        let row = Row::of(expr)?;
+        self.rows.iter().find(|(known, _)| *known == row).map(|&(_, address)| address)
     }
 
     fn row_offset(&mut self, base: Option<&TExpr>, slow: Block) -> Value {
@@ -1316,6 +1406,18 @@ impl Generator<'_> {
             }
             TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).first().copied(),
             TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
+            TKind::Index(list, index) if let Some(row) = self.known_row(expr) => {
+                let [bad, good] = [(); 2].map(|()| self.b.create_block());
+                self.b.ins().brif(row, good, &[], bad, &[]);
+                self.b.set_cold_block(bad);
+                self.b.switch_to_block(bad);
+                let list = self.expr(list);
+                let index = self.expr(index);
+                self.item_address(list, index, &expr.ty, expr.line);
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                self.b.switch_to_block(good);
+                row
+            }
             TKind::Index(list, index) => {
                 let from = self.expr(list);
                 let index = self.expr(index);
@@ -1668,20 +1770,6 @@ fn same(a: &TExpr, b: &TExpr) -> bool {
 
 // None as the inner value represents a zero offset. The induction variable
 // cannot appear in a hoisted operand, even under another multiplication.
-/// A list of floats that stays the same through the loop: a variable, or `m[row]` of one.
-/// Rows of a list of lists are never in the same memory, so the runtime's check still holds.
-fn fixed_row(list: &TExpr, j: usize) -> Option<(usize, Option<&TExpr>)> {
-    match &list.kind {
-        TKind::Local(x) => Some((*x, None)),
-        TKind::Index(outer, row) => match (&outer.kind, &row.kind) {
-            (TKind::Local(x), TKind::Int(_)) => Some((*x, Some(row))),
-            (TKind::Local(x), TKind::Local(r)) if *r != j => Some((*x, Some(row))),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn row_base(index: &TExpr, j: usize) -> Option<Option<&TExpr>> {
     let is_index = |v: &TExpr| matches!(v.kind, TKind::Local(x) if x == j);
     let fixed = |v: &TExpr| matches!(v.kind, TKind::Int(_)) || matches!(v.kind, TKind::Local(x) if x != j);

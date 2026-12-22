@@ -437,3 +437,52 @@ big = [big[599_999]; 2]
 big = twice(big)
 print(big)"#, "[10, 12]\n[20, 24]\n[24, 20, 2]\n[27, 27]\n[28, 28, 28]\n[[56, 56, 56], [112, 112, 112]]\n[[112, 112, 112]]\n[12, 2, 7]\n[4, 3]\n[6, 6]");
 }
+
+#[test]
+fn a_row_read_in_a_loop_follows_every_change() {
+    prints("rows-in-loops", r#"
+fn grow(var m: [[int]], r: int) { for i in 0..40 { push(m[r], i) } }
+fn next(var r: int) { r = (r + 1) % 3 }
+fn sum(m: [[int]], r: int, n: int) -> int { var s = 0; for j in 0..n { s += m[r][j] }; return s }
+var m = [[1, 2], [3, 4], [5, 6]]
+var r = 0
+var seen: [int] = []
+for i in 0..3 { push(seen, m[r][0]); swap(m, 0, 2) }
+for i in 0..3 { push(seen, m[r][1]); m[r] = [i, i * 10] }
+for i in 0..3 { push(seen, len(m[r])); push(m[r], i) }
+for i in 0..60 { push(m[r], i); if i % 30 == 29 { push(seen, m[r][i]) } }
+for i in 0..2 { push(seen, len(m[1])); grow(var m, 1) }
+for i in 0..4 { push(seen, m[r][1]); next(var r) }
+while r < 2 { push(seen, m[r][0]); r += 1 }
+print(seen)
+r = 0
+for i in 0..2 { for j in 0..2 { m[r][j] += m[1][j] }; r += 1 }
+print("{m[0][0]} {m[0][1]} {m[1][0]} {m[1][1]} {sum(m, 1, 5)}")
+var steps = 0
+for i in 0..3 {
+  let old = m
+  m = [[i, steps], [steps, i]]
+  for j in 0..2 { steps += old[1][j] + m[0][j] }
+}
+print(steps)
+let far = 9
+for i in 0..0 { steps += m[far][i] }
+for i in 0..3 { if i > 5 { steps += m[far][i] } }
+print(steps)
+var out: [int] = []
+for i in 0..3 {
+  push(out, m[1][0])
+  if i > 0 { if i == 1 { m[1] = [70, 71] } else { for k in 0..2 { swap(m, k, 1) } } }
+  for k in 0..2 { push(out, m[1][k]); if k == 0 { m[1] = [i, k + 80] } }
+}
+for i in 0..2 { push(out, m[0][0]) }
+m[0] = [500]
+push(out, m[0][0])
+for i in 0..2 { push(out, m[0][0]) }
+var k = 0
+while k < 3 and m[0][0] >= 500 { m[0] = [m[0][0] + 1]; k += 1 }
+print("{out} {k} {m[0]}")"#, "[1, 5, 1, 6, 0, 10, 2, 3, 4, 24, 54, 2, 42, 20, 4, 2, 20, 3]\n5 24 6 8 17\n75\n75\n[29, 29, 80, 0, 70, 80, 1, 2, 80, 1, 1, 500, 500, 500] 3 [503]");
+    // A row that was there once: its address is still in memory, just past the end.
+    mistakes("bad-row", "var m = [[1], [2], [3]]\nlet far = 2; let last = pop(m); var s = 0\nfor i in 0..3 {\ns += len(last)\nif i == 1 { s += m[far][0] }\n}", &["index-out-of-range 5"]);
+    mistakes("bad-row-number", "let m = [[1], [2]]\nvar s = 0\nwhile s < 5 {\ns += m[0][0]\nif s > 2 {\ns += len(m[7])\n}\n}", &["index-out-of-range 6"]);
+}

@@ -38,9 +38,18 @@ impl Drop for Compiled {
 /// `lowest_stack` is the address below which a call counts as endless recursion.
 pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compiled {
     let mut flags = settings::builder();
-    for (name, value) in
-        [("opt_level", "speed"), ("enable_probestack", "true"), ("probestack_strategy", "inline"), ("is_pic", "false")]
-    {
+    // The verifier finds mistakes in this file, not in the program, and takes a quarter of the
+    // time. The tests and the fuzzers run debug builds, where it is on.
+    let verify = if cfg!(debug_assertions) { "true" } else { "false" };
+    for (name, value) in [
+        ("opt_level", "speed"),
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
+        ("is_pic", "false"),
+        ("enable_verifier", verify),
+        // Nothing ever unwinds through compiled code: an error ends the process.
+        ("unwind_info", "false"),
+    ] {
         flags.set(name, value).expect("a setting Cranelift knows");
     }
     let isa = cranelift_native::builder().expect("a supported processor").finish(settings::Flags::new(flags));

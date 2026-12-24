@@ -486,3 +486,12 @@ print("{out} {k} {m[0]}")"#, "[1, 5, 1, 6, 0, 10, 2, 3, 4, 24, 54, 2, 42, 20, 4,
     mistakes("bad-row", "var m = [[1], [2], [3]]\nlet far = 2; let last = pop(m); var s = 0\nfor i in 0..3 {\ns += len(last)\nif i == 1 { s += m[far][0] }\n}", &["index-out-of-range 5"]);
     mistakes("bad-row-number", "let m = [[1], [2]]\nvar s = 0\nwhile s < 5 {\ns += m[0][0]\nif s > 2 {\ns += len(m[7])\n}\n}", &["index-out-of-range 6"]);
 }
+
+#[test]
+fn counting_only_fails_when_it_counts() {
+    let top = "let top = 9223372036854775807\nlet low = -top - 1\nlet yes = true\n";
+    prints("count", &format!("{top}var a = top\nvar b = low\nvar c = 5\nvar d = 5\nif not yes {{ a += 1 }}\nif not yes {{ b -= 1 }}\nif yes {{ c += -7 }}\nfor i in 0..10 {{ if i % 3 == 1 {{ d -= 2 }} }}\nprint(\"{{a}} {{b}} {{c}} {{d}}\")"), "9223372036854775807 -9223372036854775808 -2 -1");
+    mistakes("count", &format!("{top}var a = top\nif yes {{\na += 1\n}}"), &["result-too-big 6"]);
+    mistakes("count", &format!("{top}var a = low\nif yes {{\na -= 1\n}}"), &["result-too-big 6"]);
+    mistakes("count", &format!("{top}var a = 1\nlet xs = [1]\nif xs[a] > 0 {{\na += 1\n}}"), &["index-out-of-range 6"]);
+}

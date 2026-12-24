@@ -668,6 +668,22 @@ impl Generator<'_> {
                 self.call_or_value(expr);
             }
             TStmt::If(condition, then, otherwise) => {
+                // Counting: it adds 0 when the condition is false, so the check stays exact. On data
+                // without a pattern, a branch would be guessed wrong again and again.
+                if let ([TStmt::Set(local, sum)], []) = (&then[..], &otherwise[..])
+                    && let TKind::Binary(op @ (Op::Add | Op::Sub), old, amount) = &sum.kind
+                    && matches!(old.kind, TKind::Local(old) if old == *local)
+                    && let TKind::Int(amount) = amount.kind
+                    && !matches!(condition.kind, TKind::Binary(Op::And | Op::Or, ..))
+                {
+                    let flag = self.expr(condition);
+                    let (amount, zero) = (self.int(amount), self.int(0));
+                    let amount = self.b.ins().select(flag, amount, zero);
+                    let old = self.b.use_var(self.var(*local));
+                    let new = self.binary(*op, &Type::Int, old, amount, sum.line, None);
+                    self.b.def_var(self.var(*local), new);
+                    return;
+                }
                 if let [TStmt::Set(local, a)] = &then[..] {
                     let old = TExpr { ty: a.ty.clone(), kind: TKind::Local(*local), line: a.line };
                     let b = match &otherwise[..] {

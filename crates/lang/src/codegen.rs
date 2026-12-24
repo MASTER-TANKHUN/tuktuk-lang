@@ -108,7 +108,12 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         let params = function.locals[..function.params].iter().zip(&function.var_params);
         let params = params.flat_map(|(ty, &can_change)| if can_change { vec![i] } else { words(ty, &structs) });
         let returns = (function.returns != Type::Nothing && out.is_none()).then(|| machine_type(&function.returns));
-        let signature = signature(&module, out.into_iter().chain(params), returns);
+        let mut signature = signature(&module, out.into_iter().chain(params), returns);
+        // Windows passes four values in registers. Functions that only call each other can use
+        // the way that passes six. Rust calls the main one, so that keeps the usual way.
+        if index != program.main {
+            signature.call_conv = isa::CallConv::SystemV;
+        }
         (format!("user{index}"), signature)
     };
     let signatures: Vec<_> = program.functions.iter().enumerate().map(declare).collect();

@@ -518,3 +518,19 @@ fn what_was_checked_once_is_forgotten_when_it_changes() {
         mistakes("ways", &format!("{top}{code}"), &[&format!("{kind} {line}")]);
     }
 }
+
+#[test]
+fn quotient_and_remainder_of_the_same_two_numbers() {
+    let low = "let low = -9223372036854775807 - 1\n";
+    let both = "fn first(a: int, b: int) -> [int] { let r = a % b; let q = a / b; return [q, r] }\nfn last(a: int, b: int) -> [int] { let q = a / b; let r = a % b; return [q, r] }\nfn only(a: int, b: int) -> int { return a % b }\nfn natural(a: int, l: [int]) -> [int] { let n = len(l); return [a % n, a / n, a % n] }\n";
+    for (a, b) in [(17i64, 5i64), (-17, 5), (17, -5), (-17, -5), (0, 3), (7, -1), (i64::MAX, -1), (i64::MIN, 1), (i64::MIN, 2), (i64::MAX, i64::MIN), (3, i64::MAX), (-(1 << 62), 3)] {
+        let number = |n: i64| if n == i64::MIN { "low".to_string() } else { n.to_string() };
+        let (q, r) = (a / b, a % b);
+        prints("divide", &format!("{both}{low}let a = {}\nlet b = {}\nprint(\"{{first(a, b)}} {{last(a, b)}} {{only(a, b)}} {{natural(a, [0; 5])}}\")", number(a), number(b)), &format!("[{q}, {r}] [{q}, {r}] {r} [{}, {}, {}]", a % 5, a / 5, a % 5));
+    }
+    prints("divide", &format!("{both}{low}print(only(low, -1))"), "0");
+    for name in ["first", "last"] {
+        mistakes("divide", &format!("{both}{low}print({name}(low, -1))"), &[&format!("result-too-big {}", if name == "first" { 1 } else { 2 })]);
+        mistakes("divide", &format!("{both}{low}print({name}(low, 0))"), &[&format!("divide-by-zero {}", if name == "first" { 1 } else { 2 })]);
+    }
+}

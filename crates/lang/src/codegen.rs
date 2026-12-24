@@ -158,6 +158,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             fixed: Vec::new(),
             shorter: Vec::new(),
             facts: Facts::default(),
+            divided: HashSet::new(),
             headers,
             items,
         };
@@ -292,6 +293,8 @@ struct Generator<'a> {
     /// The variables with a list that this loop may make shorter.
     shorter: Vec<Variable>,
     facts: Facts,
+    /// Each pair of variables where the function divides the first by the second.
+    divided: HashSet<(usize, usize)>,
     /// Where `continue` and `break` go, and how many blocks were open around the loop, innermost
     /// last.
     loops: Vec<(Block, Block, usize)>,
@@ -319,6 +322,12 @@ enum Fact {
     NotZero(Term),
     /// `l / r` fits in an int.
     Divides(Term, Term),
+    /// The function has `l / r` somewhere, and not only `l % r`.
+    DividesToo(Term, Term),
+    /// `l / r`, which didn't fail. With its result.
+    Quotient(Term, Term),
+    /// The same, but divided by 1 if `r` is -1, so that it can't fail.
+    Halfway(Term, Term),
     /// An int from 0 on.
     Natural(Term),
     /// The first is from 0 on and below the second.
@@ -355,6 +364,20 @@ impl Row {
             TKind::Int(number) => Some(Row { list, index: None, number }),
             _ => None,
         }
+    }
+}
+
+fn find_divisions(body: &[TStmt], divided: &mut HashSet<(usize, usize)>) {
+    for stmt in body {
+        let (parts, bodies) = stmt.parts();
+        for part in parts {
+            part.visit(&mut |expr| {
+                if let TKind::Binary(Op::Div, l, r) = &expr.kind && let (TKind::Local(l), TKind::Local(r)) = (&l.kind, &r.kind) {
+                    divided.insert((*l, *r));
+                }
+            });
+        }
+        bodies.into_iter().for_each(|body| find_divisions(body, divided));
     }
 }
 
@@ -432,6 +455,7 @@ impl Generator<'_> {
             };
             self.set_words(local, &values);
         }
+        find_divisions(&function.body, &mut self.divided);
         self.owned.push(Vec::new());
         self.statements(&function.body);
         if function.returns == Type::Nothing {
@@ -1684,6 +1708,9 @@ impl Generator<'_> {
                     _ => None,
                 };
                 let [l, r] = [left, right].map(|side| self.expr(side));
+                if matches!((&left.kind, &right.kind), (TKind::Local(l), TKind::Local(r)) if *op == Op::Rem && self.divided.contains(&(*l, *r))) {
+                    self.learn(Fact::DividesToo(self.term(l), self.term(r)), l);
+                }
                 let value = self.binary(*op, &left.ty, l, r, expr.line, constant);
                 // Joining takes the left side over.
                 if *op != Op::Add {
@@ -2001,7 +2028,11 @@ impl Generator<'_> {
                         });
                     }
                 }
-                let result = if op == Op::Div { self.b.ins().sdiv(l, r) } else { self.b.ins().srem(l, r) };
+                let result = if constant.is_some() {
+                    if op == Op::Div { self.b.ins().sdiv(l, r) } else { self.b.ins().srem(l, r) }
+                } else {
+                    self.divide(op, l, r)
+                };
                 if self.is_natural(lt) && self.is_natural(rt) {
                     let term = self.term(result);
                     self.learn(Fact::Natural(term), result);
@@ -2031,6 +2062,44 @@ impl Generator<'_> {
                 result
             }
         }
+    }
+
+    /// Dividing takes several times as long as anything else, so `l / r` and `l % r` share one.
+    fn divide(&mut self, op: Op, l: Value, r: Value) -> Value {
+        let (lt, rt) = (self.term(l), self.term(r));
+        let whole = self.known(Fact::Quotient(lt, rt));
+        let natural = self.is_natural(rt);
+        let turned = |g: &mut Self| g.b.ins().icmp_imm_s(IntCC::Equal, r, -1);
+        if op == Op::Rem {
+            let (quotient, by) = match whole {
+                Some(quotient) => (quotient, r),
+                None if self.known(Fact::DividesToo(lt, rt)).is_none() => return self.b.ins().srem(l, r),
+                None => {
+                    let by = if natural {
+                        r
+                    } else {
+                        let (turned, one) = (turned(self), self.int(1));
+                        self.b.ins().select(turned, one, r)
+                    };
+                    let quotient = self.b.ins().sdiv(l, by);
+                    self.learn(Fact::Halfway(lt, rt), quotient);
+                    (quotient, by)
+                }
+            };
+            let product = self.b.ins().imul(quotient, by);
+            return self.b.ins().isub(l, product);
+        }
+        let quotient = match (whole, self.known(Fact::Halfway(lt, rt))) {
+            (Some(quotient), _) => quotient,
+            (None, Some(quotient)) if natural => quotient,
+            (None, Some(quotient)) => {
+                let (turned, opposite) = (turned(self), self.b.ins().ineg(l));
+                self.b.ins().select(turned, opposite, quotient)
+            }
+            _ => self.b.ins().sdiv(l, r),
+        };
+        self.learn(Fact::Quotient(lt, rt), quotient);
+        quotient
     }
 
     /// `l op r`, and whether that is too big.

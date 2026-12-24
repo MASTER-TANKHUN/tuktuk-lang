@@ -33,7 +33,7 @@ pub fn start(file: &str, source: &str) {
 
 // ---- errors
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 #[repr(i64)]
 pub enum Failure {
     DivideByZero,
@@ -62,6 +62,8 @@ impl Failure {
 /// shortcut: an error ends the whole process. A server needs one failed request to end
 /// alone.
 pub extern "C" fn fail(failure: i64, line: i64, a: i64, b: i64) {
+    // SAFETY: for this one, compiled code gives the list that the index is for.
+    let b = if failure == Failure::Index as i64 { unsafe { *(b as *const i64) } } else { b };
     let (code, message) = match Failure::ALL[failure as usize] {
         Failure::DivideByZero => ("divide-by-zero", "can't divide by zero".to_string()),
         Failure::TooBig => ("result-too-big", "the result is too big for an int".to_string()),

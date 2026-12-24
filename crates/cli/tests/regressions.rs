@@ -495,3 +495,26 @@ fn counting_only_fails_when_it_counts() {
     mistakes("count", &format!("{top}var a = low\nif yes {{\na -= 1\n}}"), &["result-too-big 6"]);
     mistakes("count", &format!("{top}var a = 1\nlet xs = [1]\nif xs[a] > 0 {{\na += 1\n}}"), &["index-out-of-range 6"]);
 }
+
+/// Compiled code remembers what it has calculated and checked. In a debug build it also stops when
+/// it remembers something wrong.
+#[test]
+fn what_was_checked_once_is_forgotten_when_it_changes() {
+    let cut = "fn cut(var l: [int]) { pop(l) }\nfn drain(var l: [int], n: int) { for i in 0..n { cut(var l) } }\n";
+    // A list gets shorter in a loop, in one side of an `if`, or in a function, without moving.
+    for change in ["pop(xs)", "cut(var xs)", "drain(var xs, 1)", "for i in 0..1 { pop(xs) }", "for i in 1..len(xs) step 9 { cut(var xs) }", "if n > 2 { pop(xs) }", "if n < 2 { } else { cut(var xs) }", "while len(xs) > 2 { pop(xs) }", "for i in 0..3 { if i == 1 { pop(xs); break } }"] {
+        mistakes("shorter", &format!("{cut}let n = 3\nvar xs = [7; n]\nvar s = xs[2] + xs[n - 1]\n{change}\nprint(len(xs))\ns += xs[1]\ns += xs[2]"), &["index-out-of-range 9"]);
+        prints("shorter", &format!("{cut}let n = 3\nvar xs = [7; n]\nvar s = len(xs)\nfor i in 0..len(xs) {{ s += xs[i] }}\n{change}\nfor i in 0..len(xs) {{ s += xs[i] }}\nprint(\"{{s}} {{len(xs)}}\")"), "38 2");
+    }
+    // The next round of a loop looks again.
+    mistakes("round", &format!("{cut}var xs = [1, 2, 3]\nvar s = 0\nfor i in 0..3 {{\ns += xs[1]\ncut(var xs)\n}}"), &["index-out-of-range 6"]);
+    // Another list with the same length, and one that takes the name over.
+    prints("same", "let n = 4\nvar a = [1; n]\nvar b = [2; n]\nvar s = 0\nfor i in 0..n { s += a[i] * b[i]; b[i] = i }\na = b\npop(b)\nfor i in 0..n { s += a[i] }\na = [5]\nfor i in 0..len(a) { s += a[i] }\nprint(\"{s} {a} {b}\")", "19 [5] [0, 1, 2]");
+    mistakes("same", "let n = 4\nvar a = [1; n]\nvar b = [2; n]\nlet i = n - 1\nprint(a[i] + b[i])\npop(b)\nprint(a[i])\nprint(b[i])", &["index-out-of-range 8"]);
+    // Only some of the ways to a place have been through a check or a calculation.
+    let top = "let top = 9223372036854775807\nlet xs = [1, 2]\nfn no() -> bool { return false }\n";
+    for (code, line) in [("if no() and top + 1 > 0 { print(1) }\nprint(top + 1)", 5), ("if not no() or top + 1 > 0 { print(1) }\nprint(top + 1)", 5), ("let a = no() and xs[5] > 0\nprint(xs[5])", 5), ("print(if no() { top + 1 } else { 0 })\nprint(top + 1)", 5), ("if no() { print(xs[5]) } else { print(2) }\nprint(xs[5])", 5), ("for i in 0..0 { print(top * 3) }\nprint(top * 3)", 5), ("while no() or no() and top - -1 > 0 { }\nprint(top - -1)", 5), ("for i in 0..3 { if i > 0 { break }; if i < 0 { print(xs[2]) } }\nprint(xs[2])", 5), ("if not no() or xs[5] > 0 {\nprint(xs[5])\n}", 5), ("if no() and xs[5] > 0 or xs[5] > 1 { }", 4), ("while no() and xs[5] > 0 { }\nprint(xs[5])", 5), ("for i in 0..2 { if i == 0 { continue }; print(xs[i]) }\nfor i in 0..2 {\nif i == 1 { print(xs[i + 1]) }\n}", 6), ("var c = 0\nwhile c < 2 or xs[5] > 0 {\nc += 1\nif c > 0 { continue }\nprint(xs[5])\n}", 5), ("for i in -1..len(xs) {\nprint(xs[i])\n}", 5), ("let from = 0 - 2\nfor i in reverse from..len(xs) {\nif i < 0 { print(xs[i]) }\n}", 6)] {
+        let kind = if code.contains("xs[") { "index-out-of-range" } else { "result-too-big" };
+        mistakes("ways", &format!("{top}{code}"), &[&format!("{kind} {line}")]);
+    }
+}

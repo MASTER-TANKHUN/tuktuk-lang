@@ -6,10 +6,11 @@ use crate::ownership::{is_place, makes_plain_list, owns};
 use crate::runtime::{self, Failure};
 use cranelift::codegen::ir::{AliasRegion, AliasRegionData, BlockArg, MemFlagsData};
 use cranelift::codegen::inline::{Inline, InlineCommand};
-use cranelift::codegen::ir::{ExternalName, FuncRef, Function, Inst, Opcode};
+use cranelift::codegen::ir::{ExternalName, FuncRef, Function, Inst, InstructionData, Opcode, ValueDef};
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 /// Native code, kept until this is dropped.
@@ -148,6 +149,10 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             owned: Vec::new(),
             kept: HashSet::new(),
             rows: Vec::new(),
+            failures: Vec::new(),
+            fixed: Vec::new(),
+            shorter: Vec::new(),
+            facts: Facts::default(),
             headers,
             items,
         };
@@ -275,6 +280,13 @@ struct Generator<'a> {
     /// Lists in a list that stay where they are through the loops around this point, each with its
     /// address, or 0 when there is no such row.
     rows: Vec<(Row, Value)>,
+    /// Where each kind of error on each line goes, written at the end of the function.
+    failures: Vec<(Failure, u32, Block)>,
+    /// The variables that the loop about to start only reads, with their values.
+    fixed: Vec<(Variable, Value)>,
+    /// The variables with a list that this loop may make shorter.
+    shorter: Vec<Variable>,
+    facts: Facts,
     /// Where `continue` and `break` go, and how many blocks were open around the loop, innermost
     /// last.
     loops: Vec<(Block, Block, usize)>,
@@ -282,6 +294,42 @@ struct Generator<'a> {
     /// registers while a loop fills a list.
     headers: AliasRegion,
     items: AliasRegion,
+}
+
+/// A machine value, or the number it always is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Term {
+    Value(Value),
+    Int(i64),
+}
+
+/// What has been calculated or checked on every way to this point. Cranelift leaves checked
+/// arithmetic and repeated checks as they are, so nothing is written twice in the first place.
+/// Debug builds check again wherever they rely on a fact.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Fact {
+    /// `l op r` fits in an int. With its result.
+    Fits(Op, Term, Term),
+    /// An int that isn't 0.
+    NotZero(Term),
+    /// `l / r` fits in an int.
+    Divides(Term, Term),
+    /// An int from 0 on.
+    Natural(Term),
+    /// The first is from 0 on and below the second.
+    Below(Term, Term),
+    /// A list, as it was after being shortened this many times. With its length.
+    Length(Term, u32),
+}
+
+#[derive(Default)]
+struct Facts {
+    known: HashMap<Fact, Value>,
+    /// In the order they were learned. The last ones are forgotten where a block ends.
+    order: Vec<Fact>,
+    /// How many times each list may have become shorter. Every list has one owner, so nothing but
+    /// a `pop` or `var` on the variable itself can do that.
+    shortened: HashMap<Term, u32>,
 }
 
 /// `list[index]` that gives a list, with a variable or a number for the index.
@@ -305,36 +353,60 @@ impl Row {
     }
 }
 
-/// The rows that a statement reads, and every variable in it that gets another value, or whose
-/// inner lists may get another place.
-fn find_rows(stmt: &TStmt, structs: &[TStruct], rows: &mut Vec<Row>, changed: &mut HashSet<usize>) {
-    let mut places = Vec::new();
-    match stmt {
-        TStmt::Let(local, _) | TStmt::Set(local, _) | TStmt::SetField { local, .. } | TStmt::ForRange { local, .. } | TStmt::ForEach { local, .. } => {
-            changed.insert(*local);
+/// What a loop does.
+#[derive(Default)]
+struct Survey {
+    /// The rows it reads.
+    rows: Vec<Row>,
+    read: HashSet<usize>,
+    /// Every variable that gets another value, or whose inner lists may get another place.
+    changed: HashSet<usize>,
+    /// Those with a list that may lose items.
+    shorter: HashSet<usize>,
+    /// The variables that begin in it.
+    inner: HashSet<usize>,
+}
+
+impl Survey {
+    fn look(&mut self, stmt: &TStmt, structs: &[TStruct]) {
+        let (mut places, mut shorter): (Vec<&TExpr>, Vec<&TExpr>) = (Vec::new(), Vec::new());
+        match stmt {
+            TStmt::Let(local, _) | TStmt::ForRange { local, .. } | TStmt::ForEach { local, .. } => {
+                self.changed.insert(*local);
+                self.inner.insert(*local);
+            }
+            TStmt::Set(local, _) | TStmt::SetField { local, .. } => _ = self.changed.insert(*local),
+            TStmt::SetItem { list, value, .. } if owns(&value.ty, structs) => places.push(list),
+            _ => {}
         }
-        TStmt::SetItem { list, value, .. } if owns(&value.ty, structs) => places.push(list),
-        _ => {}
+        let (parts, bodies) = stmt.parts();
+        for part in parts {
+            part.visit(&mut |expr| match &expr.kind {
+                TKind::Var(place) => shorter.push(place),
+                TKind::Builtin(Builtin::Pop, args) => shorter.push(&args[0]),
+                TKind::Move(place) => places.push(place),
+                TKind::Builtin(Builtin::Push | Builtin::Swap, args) => places.push(&args[0]),
+                TKind::Local(local) => _ = self.read.insert(*local),
+                _ => self.rows.extend(Row::of(expr).filter(|row| !self.rows.contains(row))),
+            });
+        }
+        for (places, gets_shorter) in [(places, false), (shorter, true)] {
+            let mut roots = Vec::new();
+            places.into_iter().for_each(|place| place.roots(&mut roots));
+            self.changed.extend(&roots);
+            if gets_shorter {
+                self.shorter.extend(roots);
+            }
+        }
+        bodies.into_iter().flatten().for_each(|stmt| self.look(stmt, structs));
     }
-    let (parts, bodies) = stmt.parts();
-    for part in parts {
-        part.visit(&mut |expr| match &expr.kind {
-            TKind::Var(place) | TKind::Move(place) => places.push(place),
-            TKind::Builtin(Builtin::Push | Builtin::Pop | Builtin::Swap, args) => places.push(&args[0]),
-            _ => rows.extend(Row::of(expr).filter(|row| !rows.contains(row))),
-        });
-    }
-    let mut roots = Vec::new();
-    places.into_iter().for_each(|place| place.roots(&mut roots));
-    changed.extend(roots);
-    bodies.into_iter().flatten().for_each(|stmt| find_rows(stmt, structs, rows, changed));
 }
 
 impl Generator<'_> {
     fn function(&mut self, function: &TFunction, lowest_stack: usize, is_main: bool) {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
-        self.b.switch_to_block(entry);
+        self.enter(entry);
 
         let stack = self.b.ins().get_stack_pointer(types::I64);
         let too_deep = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, stack, lowest_stack as i64);
@@ -368,11 +440,73 @@ impl Generator<'_> {
             // The checker proved that every path has returned by now.
             self.b.ins().trap(TrapCode::unwrap_user(1));
         }
-        self.b.seal_all_blocks();
+        self.report_failures();
+    }
+
+    /// Goes on in this block. Every way into it must exist by now: then Cranelift knows at once
+    /// which variables are still what they were, and doesn't read them again.
+    fn enter(&mut self, block: Block) {
+        self.b.seal_block(block);
+        self.b.switch_to_block(block);
+    }
+
+    /// Nothing gets past a `return` or `break`, so there is no way from there into `to`.
+    fn jump(&mut self, to: Block, args: &[BlockArg]) {
+        if self.b.is_unreachable() {
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+        } else {
+            self.b.ins().jump(to, args);
+        }
+    }
+
+    // ---- facts
+
+    fn term(&self, value: Value) -> Term {
+        let dfg = &self.b.func.dfg;
+        let value = dfg.resolve_aliases(value);
+        match dfg.value_def(value) {
+            ValueDef::Result(inst, _) if let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[inst] => Term::Int(imm.bits()),
+            _ => Term::Value(value),
+        }
+    }
+
+    fn learn(&mut self, fact: Fact, value: Value) {
+        if let Entry::Vacant(place) = self.facts.known.entry(fact) {
+            place.insert(value);
+            self.facts.order.push(fact);
+        }
+    }
+
+    fn known(&self, fact: Fact) -> Option<Value> {
+        self.facts.known.get(&fact).copied()
+    }
+
+    fn known_facts(&self) -> usize {
+        self.facts.order.len()
+    }
+
+    /// Goes back to the first `count` facts, where the way that led to the others ends.
+    fn forget(&mut self, count: usize) {
+        for fact in self.facts.order.drain(count..) {
+            self.facts.known.remove(&fact);
+        }
+    }
+
+    fn is_natural(&self, term: Term) -> bool {
+        matches!(term, Term::Int(0..)) || self.known(Fact::Natural(term)).is_some()
+    }
+
+    /// In a debug build, stops at once when a fact turns out to be wrong.
+    fn doubt(&mut self, wrong: impl FnOnce(&mut Self) -> Value) {
+        if cfg!(debug_assertions) {
+            let wrong = wrong(self);
+            self.b.ins().trapnz(wrong, TrapCode::unwrap_user(2));
+        }
     }
 
     // ---- statements
 
+    /// Whoever asks for this has to `forget` what was learned in it.
     fn block(&mut self, body: &[TStmt]) {
         self.owned.push(Vec::new());
         if self.statements(body) {
@@ -399,26 +533,35 @@ impl Generator<'_> {
     /// Code can't be added after a jump, so whatever follows goes to a block nothing reaches.
     fn unreachable_from_here(&mut self) {
         let block = self.b.create_block();
-        self.b.switch_to_block(block);
+        self.enter(block);
     }
 
     // Conditions consume control flow. Keep the value-producing path for stored bools.
-    fn br_cond(&mut self, cond: &TExpr, yes: Block, no: Block) {
+    /// Gives how many facts hold on both ways. The ones after that only hold in `yes`.
+    fn br_cond(&mut self, cond: &TExpr, yes: Block, no: Block) -> usize {
         match &cond.kind {
             TKind::Binary(op @ (Op::And | Op::Or), left, right) => {
                 let more = self.b.create_block();
-                if *op == Op::And {
-                    self.br_cond(left, more, no);
-                } else {
-                    self.br_cond(left, yes, more);
+                let both = if *op == Op::And { self.br_cond(left, more, no) } else { self.br_cond(left, yes, more) };
+                if *op == Op::Or {
+                    self.forget(both);
                 }
-                self.b.switch_to_block(more);
+                self.enter(more);
                 self.br_cond(right, yes, no);
+                if *op == Op::Or {
+                    self.forget(both);
+                }
+                both
             }
-            TKind::Not(inner) => self.br_cond(inner, no, yes),
+            TKind::Not(inner) => {
+                let both = self.br_cond(inner, no, yes);
+                self.forget(both);
+                both
+            }
             _ => {
                 let value = self.expr(cond);
                 self.b.ins().brif(value, yes, &[], no, &[]);
+                self.known_facts()
             }
         }
     }
@@ -523,14 +666,14 @@ impl Generator<'_> {
             if matches!(list.kind, TKind::Index(..)) {
                 let next = self.b.create_block();
                 self.b.ins().brif(address, next, &[], slow, &[]);
-                self.b.switch_to_block(next);
+                self.enter(next);
             }
         }
         let factor = self.expr(factor);
         let sub = self.int(i64::from(*op == Op::Sub));
         let ok = self.call_runtime("update_row", &[dst, src, a, b, from, to, factor, sub]).expect("returns a flag");
         self.b.ins().brif(ok, done, &[], slow, &[]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         Some(done)
     }
 
@@ -540,8 +683,18 @@ impl Generator<'_> {
         if !matches!(stmt, TStmt::While(..) | TStmt::ForRange { .. } | TStmt::ForEach { .. }) {
             return;
         }
-        let (mut rows, mut changed) = (Vec::new(), HashSet::new());
-        find_rows(stmt, self.shapes, &mut rows, &mut changed);
+        let mut survey = Survey::default();
+        survey.look(stmt, self.shapes);
+        let Survey { rows, read, changed, shorter, inner } = survey;
+        // Sorted, so that the same program always gives the same code.
+        let words = |locals: std::collections::hash_set::Difference<usize, _>| -> Vec<Variable> {
+            let mut locals: Vec<usize> = locals.copied().collect();
+            locals.sort_unstable();
+            locals.into_iter().flat_map(|local| self.vars[local].clone()).collect()
+        };
+        let fixed = words(read.difference(&changed));
+        self.shorter = words(shorter.difference(&inner));
+        self.fixed = fixed.into_iter().map(|var| (var, self.b.use_var(var))).collect();
         for row in rows {
             let fixed = !changed.contains(&row.list) && row.index.is_none_or(|index| !changed.contains(&index));
             if !fixed || self.rows.iter().any(|(known, _)| *known == row) {
@@ -554,15 +707,15 @@ impl Generator<'_> {
             };
             let [inside, done] = [(); 2].map(|()| self.b.create_block());
             let address = self.b.append_block_param(done, types::I64);
-            let len = self.header(list, runtime::LEN);
+            let len = self.length(list);
             let is_inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
             let none = self.int(0);
             self.b.ins().brif(is_inside, inside, &[], done, &[BlockArg::Value(none)]);
-            self.b.switch_to_block(inside);
+            self.enter(inside);
             let place = self.unchecked_address(list, index, &Type::List(Box::new(Type::Int)));
             let found = self.load_item(place, &Type::Int);
-            self.b.ins().jump(done, &[BlockArg::Value(found)]);
-            self.b.switch_to_block(done);
+            self.jump(done, &[BlockArg::Value(found)]);
+            self.enter(done);
             self.rows.push((row, address));
         }
     }
@@ -587,7 +740,7 @@ impl Generator<'_> {
             let (offset, overflow) = self.b.ins().smul_overflow(l, r);
             let next = self.b.create_block();
             self.b.ins().brif(overflow, slow, &[], next, &[]);
-            self.b.switch_to_block(next);
+            self.enter(next);
             offset
         } else {
             self.expr(base)
@@ -698,13 +851,14 @@ impl Generator<'_> {
                     }
                 }
                 let [then_block, else_block, after] = [(); 3].map(|()| self.b.create_block());
-                self.br_cond(condition, then_block, else_block);
+                let both = self.br_cond(condition, then_block, else_block);
                 for (block, body) in [(then_block, then), (else_block, otherwise)] {
-                    self.b.switch_to_block(block);
+                    self.enter(block);
                     self.block(body);
-                    self.b.ins().jump(after, &[]);
+                    self.jump(after, &[]);
+                    self.forget(both);
                 }
-                self.b.switch_to_block(after);
+                self.enter(after);
             }
             TStmt::While(condition, body) => {
                 self.loop_with(|g, yes, no| g.br_cond(condition, yes, no), |_| {}, |_, _| {}, body);
@@ -712,6 +866,7 @@ impl Generator<'_> {
             TStmt::ForRange { local, from, to, step: None, reverse: false, body } => {
                 let from = self.expr(from);
                 let to = self.expr(to);
+                let known = self.known_facts();
                 let done = self.row_loop(*local, from, to, body);
                 let var = self.var(*local);
                 self.b.def_var(var, from);
@@ -720,15 +875,17 @@ impl Generator<'_> {
                         let i = g.b.use_var(var);
                         let cond = g.b.ins().icmp(IntCC::SignedLessThan, i, to);
                         g.b.ins().brif(cond, yes, &[], no, &[]);
+                        g.known_facts()
                     },
-                    |_| {},
+                    |g| g.learn_range(var, from, to),
                     // This can't overflow: the variable was below `to` a moment ago.
                     |g, _| g.add_one(var),
                     body,
                 );
                 if let Some(done) = done {
-                    self.b.ins().jump(done, &[]);
-                    self.b.switch_to_block(done);
+                    self.jump(done, &[]);
+                    self.enter(done);
+                    self.forget(known);
                 }
             }
             TStmt::ForRange { local, from, to, step, reverse, body } => {
@@ -744,12 +901,13 @@ impl Generator<'_> {
                     None => self.int(1),
                 };
                 let var = self.var(*local);
+                let known = self.known_facts();
                 let done = self.b.create_block();
                 if *reverse {
                     let some = self.b.create_block();
                     let any = self.b.ins().icmp(IntCC::SignedLessThan, from, to);
                     self.b.ins().brif(any, some, &[], done, &[]);
-                    self.b.switch_to_block(some);
+                    self.enter(some);
                     // Start at the highest number a step lands on. Read as unsigned, the
                     // distance fits even from the lowest int to the highest.
                     let top = self.b.ins().iadd_imm_s(to, -1);
@@ -769,8 +927,9 @@ impl Generator<'_> {
                             g.b.ins().icmp(IntCC::SignedLessThan, i, to)
                         };
                         g.b.ins().brif(cond, yes, &[], no, &[]);
+                        g.known_facts()
                     },
-                    |_| {},
+                    |g| g.learn_range(var, from, to),
                     // A step past the ends of int is past the end of the range too.
                     |g, after| {
                         let i = g.b.use_var(var);
@@ -778,13 +937,14 @@ impl Generator<'_> {
                             if *reverse { g.b.ins().ssub_overflow(i, by) } else { g.b.ins().sadd_overflow(i, by) };
                         let fits = g.b.create_block();
                         g.b.ins().brif(overflow, after, &[], fits, &[]);
-                        g.b.switch_to_block(fits);
+                        g.enter(fits);
                         g.b.def_var(var, next);
                     },
                     body,
                 );
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
+                self.jump(done, &[]);
+                self.enter(done);
+                self.forget(known);
             }
             TStmt::ForEach { local, list, body } => {
                 let ty = &self.item_type(list);
@@ -798,7 +958,7 @@ impl Generator<'_> {
                     self.owned.push(vec![Owned { vars: vec![var], ty: list_ty.clone(), may_be_gone: false }]);
                 }
                 // Nothing in the loop can change this list, so its length stays.
-                let len = self.header(list, runtime::LEN);
+                let len = self.length(list);
                 let index = self.b.declare_var(types::I64);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.b.def_var(index, zero);
@@ -809,6 +969,7 @@ impl Generator<'_> {
                         let i = g.b.use_var(index);
                         let cond = g.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
                         g.b.ins().brif(cond, yes, &[], no, &[]);
+                        g.known_facts()
                     },
                     |g| {
                         let i = g.b.use_var(index);
@@ -885,7 +1046,7 @@ impl Generator<'_> {
     /// time around. `step` may also leave, by going to the block it is given.
     fn loop_with(
         &mut self,
-        condition: impl Fn(&mut Self, Block, Block),
+        condition: impl Fn(&mut Self, Block, Block) -> usize,
         before: impl Fn(&mut Self),
         step: impl Fn(&mut Self, Block),
         body: &[TStmt],
@@ -893,19 +1054,34 @@ impl Generator<'_> {
         let [start, next, after] = [(); 3].map(|()| self.b.create_block());
         self.owned.push(Vec::new());
         self.keep_lists(body);
-        condition(self, start, after);
+        let fixed = std::mem::take(&mut self.fixed);
+        let shorter = std::mem::take(&mut self.shorter);
+        let both = condition(self, start, after);
 
         self.b.switch_to_block(start);
+        // Otherwise Cranelift only finds out at the end of the loop that these stay the same.
+        // Facts from before the loop are only about them: any other variable is a new value here.
+        for (var, value) in fixed {
+            self.b.def_var(var, value);
+        }
         before(self);
         self.loops.push((next, after, self.owned.len()));
         self.block(body);
         self.loops.pop();
-        self.b.ins().jump(next, &[]);
+        self.jump(next, &[]);
 
-        self.b.switch_to_block(next);
+        self.enter(next);
+        self.forget(both);
         step(self, after);
         condition(self, start, after);
-        self.b.switch_to_block(after);
+        self.b.seal_block(start);
+        self.enter(after);
+        self.forget(both);
+        // Such a list stays where it is, so it can be the same value as before the loop.
+        for var in shorter {
+            let value = self.b.use_var(var);
+            self.may_be_shorter(value);
+        }
         self.free_owned(self.owned.len() - 1);
         self.owned.pop();
     }
@@ -928,6 +1104,16 @@ impl Generator<'_> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// In a loop from `from` up to `to`, or back.
+    fn learn_range(&mut self, var: Variable, from: Value, to: Value) {
+        if self.is_natural(self.term(from)) {
+            let i = self.b.use_var(var);
+            let (term, to) = (self.term(i), self.term(to));
+            self.learn(Fact::Natural(term), i);
+            self.learn(Fact::Below(term, to), i);
         }
     }
 
@@ -957,17 +1143,40 @@ impl Generator<'_> {
 
     /// Stops the program when `condition` is true. `details` go into the message.
     fn fail_if(&mut self, condition: Value, failure: Failure, line: u32, details: Option<(Value, Value)>) {
-        let [bad, good] = [(); 2].map(|()| self.b.create_block());
-        self.b.ins().brif(condition, bad, &[], good, &[]);
-        self.b.set_cold_block(bad);
-        self.b.switch_to_block(bad);
-        let failure = self.int(failure as i64);
-        let line = self.int(line.into());
-        let zero = self.int(0);
-        let (a, b) = details.unwrap_or((zero, zero));
-        self.call_runtime("fail", &[failure, line, a, b]);
-        self.b.ins().trap(TrapCode::unwrap_user(1));
-        self.b.switch_to_block(good);
+        // One line often has many checks, so those of a kind share the code that reports it.
+        let known = self.failures.iter().rev().find(|known| known.0 == failure && known.1 == line);
+        let bad = match known {
+            Some(known) => known.2,
+            None => {
+                let bad = self.b.create_block();
+                self.b.set_cold_block(bad);
+                if details.is_some() {
+                    self.b.append_block_param(bad, types::I64);
+                    self.b.append_block_param(bad, types::I64);
+                }
+                self.failures.push((failure, line, bad));
+                bad
+            }
+        };
+        let good = self.b.create_block();
+        let details: Vec<BlockArg> = details.into_iter().flat_map(|(a, b)| [a, b]).map(BlockArg::Value).collect();
+        self.b.ins().brif(condition, bad, &details, good, &[]);
+        self.enter(good);
+    }
+
+    fn report_failures(&mut self) {
+        for (failure, line, bad) in std::mem::take(&mut self.failures) {
+            self.enter(bad);
+            let failure = self.int(failure as i64);
+            let line = self.int(line.into());
+            let zero = self.int(0);
+            let (a, b) = match *self.b.block_params(bad) {
+                [a, b] => (a, b),
+                _ => (zero, zero),
+            };
+            self.call_runtime("fail", &[failure, line, a, b]);
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+        }
     }
 
     // ---- lists
@@ -982,6 +1191,34 @@ impl Generator<'_> {
     fn header(&mut self, list: Value, field: i32) -> Value {
         let flags = MemFlagsData::trusted().with_alias_region(Some(self.headers));
         self.b.ins().load(types::I64, flags, list, field)
+    }
+
+    fn length_fact(&self, list: Value) -> Fact {
+        let list = self.term(list);
+        Fact::Length(list, self.facts.shortened.get(&list).copied().unwrap_or(0))
+    }
+
+    fn has_length(&mut self, list: Value, len: Value) {
+        self.learn(self.length_fact(list), len);
+        self.learn(Fact::Natural(self.term(len)), len);
+    }
+
+    fn may_be_shorter(&mut self, list: Value) {
+        *self.facts.shortened.entry(self.term(list)).or_default() += 1;
+    }
+
+    fn length(&mut self, list: Value) -> Value {
+        let fact = self.length_fact(list);
+        if let Some(len) = self.known(fact) {
+            self.doubt(|g| {
+                let real = g.header(list, runtime::LEN);
+                g.b.ins().icmp(IntCC::NotEqual, real, len)
+            });
+            return len;
+        }
+        let len = self.header(list, runtime::LEN);
+        self.has_length(list, len);
+        len
     }
 
     fn set_len(&mut self, list: Value, len: Value) {
@@ -1033,7 +1270,7 @@ impl Generator<'_> {
             let after = may_be_gone.then(|| {
                 let [there, after] = [(); 2].map(|()| self.b.create_block());
                 self.b.ins().brif(list, there, &[], after, &[]);
-                self.b.switch_to_block(there);
+                self.enter(there);
                 after
             });
             if owns(item, self.shapes) {
@@ -1044,8 +1281,8 @@ impl Generator<'_> {
                 self.call_runtime("free_list", &[list, size]);
             }
             if let Some(after) = after {
-                self.b.ins().jump(after, &[]);
-                self.b.switch_to_block(after);
+                self.jump(after, &[]);
+                self.enter(after);
             }
         }
     }
@@ -1055,10 +1292,10 @@ impl Generator<'_> {
         let [long, after] = [(); 2].map(|()| self.b.create_block());
         let is_short = self.b.ins().band_imm_u(text, 1);
         self.b.ins().brif(is_short, after, &[], long, &[]);
-        self.b.switch_to_block(long);
+        self.enter(long);
         work(self);
-        self.b.ins().jump(after, &[]);
-        self.b.switch_to_block(after);
+        self.jump(after, &[]);
+        self.enter(after);
     }
 
     /// Frees a value that was only needed for a moment, unless it belongs to a variable.
@@ -1147,19 +1384,29 @@ impl Generator<'_> {
     fn pop(&mut self, list: &TExpr, line: u32) -> Value {
         let ty = self.item_type(list);
         let list = self.expr(list);
-        let len = self.header(list, runtime::LEN);
+        let len = self.length(list);
         let empty = self.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
         self.fail_if(empty, Failure::PopEmpty, line, None);
         let last = self.b.ins().iadd_imm_s(len, -1);
         self.set_len(list, last);
+        self.may_be_shorter(list);
+        self.has_length(list, last);
         self.unchecked_address(list, last, &ty)
     }
 
     fn item_address(&mut self, list: Value, index: Value, ty: &Type, line: u32) -> Value {
-        let len = self.header(list, runtime::LEN);
+        let len = self.length(list);
+        let inside = Fact::Below(self.term(index), self.term(len));
         // Read as unsigned, a negative index is huge, so one comparison covers both ends.
-        let outside = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
-        self.fail_if(outside, Failure::Index, line, Some((index, len)));
+        let outside = |g: &mut Self| g.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+        if self.known(inside).is_some() {
+            self.doubt(outside);
+        } else {
+            let outside = outside(self);
+            self.fail_if(outside, Failure::Index, line, Some((index, list)));
+            self.learn(inside, index);
+            self.learn(Fact::Natural(self.term(index)), index);
+        }
         self.unchecked_address(list, index, ty)
     }
 
@@ -1226,13 +1473,14 @@ impl Generator<'_> {
             TKind::If(condition, then, otherwise) => {
                 let [then_block, else_block, done] = [(); 3].map(|()| self.b.create_block());
                 let results = fields.iter().map(|ty| self.b.append_block_param(done, machine_type(ty))).collect();
-                self.br_cond(condition, then_block, else_block);
+                let both = self.br_cond(condition, then_block, else_block);
                 for (block, side) in [(then_block, then), (else_block, otherwise)] {
-                    self.b.switch_to_block(block);
+                    self.enter(block);
                     let values: Vec<BlockArg> = self.values(side).into_iter().map(BlockArg::Value).collect();
-                    self.b.ins().jump(done, &values);
+                    self.jump(done, &values);
+                    self.forget(both);
                 }
-                self.b.switch_to_block(done);
+                self.enter(done);
                 results
             }
             _ => unreachable!("nothing else gives a struct"),
@@ -1249,9 +1497,14 @@ impl Generator<'_> {
         let mut values: Vec<Value> = slot.map(|slot| self.b.ins().stack_addr(types::I64, slot, 0)).into_iter().collect();
         let mut lent = Vec::new();
         let mut temporary = Vec::new();
+        let mut shorter = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             match &arg.kind {
-                TKind::Var(list) if self.in_place[index][i] => values.push(self.expr(list)),
+                TKind::Var(list) if self.in_place[index][i] => {
+                    let list = self.expr(list);
+                    values.push(list);
+                    shorter.push(list);
+                }
                 TKind::Var(place) => values.push(self.lend(place, &mut lent)),
                 _ => {
                     let words = self.values(arg);
@@ -1269,6 +1522,9 @@ impl Generator<'_> {
         } else {
             self.call(self.functions[index], &values)
         };
+        for list in shorter {
+            self.may_be_shorter(list);
+        }
         for (place, slot, item) in lent {
             self.take_back(place, slot, item);
         }
@@ -1409,10 +1665,12 @@ impl Generator<'_> {
                     Op::And => self.b.ins().brif(left, more, &[], done, &decided),
                     _ => self.b.ins().brif(left, done, &decided, more, &[]),
                 };
-                self.b.switch_to_block(more);
+                self.enter(more);
+                let known = self.known_facts();
                 let right = self.expr(right);
-                self.b.ins().jump(done, &[BlockArg::Value(right)]);
-                self.b.switch_to_block(done);
+                self.jump(done, &[BlockArg::Value(right)]);
+                self.forget(known);
+                self.enter(done);
                 result
             }
             TKind::Binary(op, left, right) => {
@@ -1435,12 +1693,14 @@ impl Generator<'_> {
                 let [bad, good] = [(); 2].map(|()| self.b.create_block());
                 self.b.ins().brif(row, good, &[], bad, &[]);
                 self.b.set_cold_block(bad);
-                self.b.switch_to_block(bad);
+                self.enter(bad);
+                let known = self.known_facts();
                 let list = self.expr(list);
                 let index = self.expr(index);
                 self.item_address(list, index, &expr.ty, expr.line);
+                self.forget(known);
                 self.b.ins().trap(TrapCode::unwrap_user(1));
-                self.b.switch_to_block(good);
+                self.enter(good);
                 row
             }
             TKind::Index(list, index) => {
@@ -1513,13 +1773,14 @@ impl Generator<'_> {
                 }
                 let [then_block, else_block, done] = [(); 3].map(|()| self.b.create_block());
                 let result = self.b.append_block_param(done, machine_type(&expr.ty));
-                self.br_cond(condition, then_block, else_block);
+                let both = self.br_cond(condition, then_block, else_block);
                 for (block, side) in [(then_block, then), (else_block, otherwise)] {
-                    self.b.switch_to_block(block);
+                    self.enter(block);
                     let value = self.expr(side);
-                    self.b.ins().jump(done, &[BlockArg::Value(value)]);
+                    self.jump(done, &[BlockArg::Value(value)]);
+                    self.forget(both);
                 }
-                self.b.switch_to_block(done);
+                self.enter(done);
                 result
             }
         })
@@ -1544,7 +1805,9 @@ impl Generator<'_> {
                 let fill = self.bits(value);
                 let count = self.expr(count);
                 let old = trimmed(self);
-                self.call_runtime(make, &[old, count, fill, line]).expect("returns a list")
+                let list = self.call_runtime(make, &[old, count, fill, line]).expect("returns a list");
+                self.has_length(list, count);
+                list
             }
             TKind::List(values) => {
                 let (len, zero) = (self.int(values.len() as i64), self.int(0));
@@ -1580,7 +1843,7 @@ impl Generator<'_> {
                 let len = if args[0].ty == Type::Text {
                     self.call_runtime("text_len", &[value]).expect("returns a number")
                 } else {
-                    self.header(value, runtime::LEN)
+                    self.length(value)
                 };
                 self.free_temporary(&args[0], &[value]);
                 Some(len)
@@ -1596,12 +1859,12 @@ impl Generator<'_> {
                 let fields = self.fields(ty);
                 // Write it here while there is room. Only a full list needs the runtime.
                 let [room, full, done] = [(); 3].map(|()| self.b.create_block());
-                let len = self.header(list, runtime::LEN);
+                let len = self.length(list);
                 let capacity = self.header(list, runtime::CAPACITY);
                 let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, len, capacity);
                 self.b.ins().brif(fits, room, &[], full, &[]);
                 self.b.set_cold_block(full);
-                self.b.switch_to_block(room);
+                self.enter(room);
                 let address = self.unchecked_address(list, len, ty);
                 match &fields {
                     Some(fields) => self.store_fields(address, 0, &values, fields),
@@ -1612,8 +1875,8 @@ impl Generator<'_> {
                 }
                 let longer = self.b.ins().iadd_imm_s(len, 1);
                 self.set_len(list, longer);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(full);
+                self.jump(done, &[]);
+                self.enter(full);
                 let line = self.int(line.into());
                 let moved = match &fields {
                     Some(fields) => {
@@ -1636,8 +1899,8 @@ impl Generator<'_> {
                     (TKind::Field(base, field), _) if let TKind::Local(local) = base.kind => self.b.def_var(self.vars[local][*field], moved),
                     _ => unreachable!("the checker requires a place"),
                 }
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
+                self.jump(done, &[]);
+                self.enter(done);
                 None
             }
             Builtin::Pop => {
@@ -1721,29 +1984,69 @@ impl Generator<'_> {
                 _ => self.b.ins().fdiv(l, r),
             },
             _ if matches!(op, Op::Div | Op::Rem) => {
+                let (lt, rt) = (self.term(l), self.term(r));
                 // A literal other than 0 and -1 can't fail.
                 if !constant.is_some_and(|n| n != 0 && n != -1) {
-                    let zero = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
-                    self.fail_if(zero, Failure::DivideByZero, line, None);
-                    if op == Op::Div {
-                        let lowest = self.b.ins().icmp_imm_s(IntCC::Equal, l, i64::MIN);
-                        let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, r, -1);
-                        let overflow = self.b.ins().band(lowest, minus_one);
-                        self.fail_if(overflow, Failure::TooBig, line, None);
+                    self.fail_unless_known(Fact::NotZero(rt), Failure::DivideByZero, line, |g| g.b.ins().icmp_imm_s(IntCC::Equal, r, 0));
+                    if op == Op::Div && !self.is_natural(lt) {
+                        self.fail_unless_known(Fact::Divides(lt, rt), Failure::TooBig, line, |g| {
+                            let lowest = g.b.ins().icmp_imm_s(IntCC::Equal, l, i64::MIN);
+                            let minus_one = g.b.ins().icmp_imm_s(IntCC::Equal, r, -1);
+                            g.b.ins().band(lowest, minus_one)
+                        });
                     }
                 }
-                if op == Op::Div { self.b.ins().sdiv(l, r) } else { self.b.ins().srem(l, r) }
+                let result = if op == Op::Div { self.b.ins().sdiv(l, r) } else { self.b.ins().srem(l, r) };
+                if self.is_natural(lt) && self.is_natural(rt) {
+                    let term = self.term(result);
+                    self.learn(Fact::Natural(term), result);
+                    if op == Op::Rem {
+                        self.learn(Fact::Below(term, rt), result);
+                    }
+                }
+                result
             }
             _ => {
-                let (result, overflow) = match op {
-                    Op::Add => self.b.ins().sadd_overflow(l, r),
-                    Op::Sub => self.b.ins().ssub_overflow(l, r),
-                    _ => self.b.ins().smul_overflow(l, r),
-                };
+                let (lt, rt) = (self.term(l), self.term(r));
+                let fact = Fact::Fits(op, lt, rt);
+                if let Some(result) = self.known(fact) {
+                    self.doubt(|g| {
+                        let (again, overflow) = g.checked(op, l, r);
+                        let other = g.b.ins().icmp(IntCC::NotEqual, again, result);
+                        g.b.ins().bor(overflow, other)
+                    });
+                    return result;
+                }
+                let (result, overflow) = self.checked(op, l, r);
                 self.fail_if(overflow, Failure::TooBig, line, None);
+                self.learn(fact, result);
+                if op != Op::Sub && self.is_natural(lt) && self.is_natural(rt) {
+                    self.learn(Fact::Natural(self.term(result)), result);
+                }
                 result
             }
         }
+    }
+
+    /// `l op r`, and whether that is too big.
+    fn checked(&mut self, op: Op, l: Value, r: Value) -> (Value, Value) {
+        match op {
+            Op::Add => self.b.ins().sadd_overflow(l, r),
+            Op::Sub => self.b.ins().ssub_overflow(l, r),
+            // Adding is quicker than multiplying.
+            _ if self.term(l) == Term::Int(2) => self.b.ins().sadd_overflow(r, r),
+            _ if self.term(r) == Term::Int(2) => self.b.ins().sadd_overflow(l, l),
+            _ => self.b.ins().smul_overflow(l, r),
+        }
+    }
+
+    fn fail_unless_known(&mut self, fact: Fact, failure: Failure, line: u32, wrong: impl FnOnce(&mut Self) -> Value) {
+        if self.known(fact).is_some() {
+            return self.doubt(wrong);
+        }
+        let wrong = wrong(self);
+        self.fail_if(wrong, failure, line, None);
+        self.learn(fact, wrong);
     }
 
     fn compare(&mut self, op: Op, ty: &Type, l: Value, r: Value) -> Value {

@@ -80,17 +80,17 @@ compiling the program. Lower is better; run `python bench/run.py` to repeat it.
 
 | | Tuktuk | Rust | Rust with overflow checks | Tuktuk / Rust |
 |---|---:|---:|---:|---:|
-| matrix | 0.021 s | 0.091 s | 0.131 s | 0.23x |
-| mandelbrot | 0.163 s | 0.151 s | 0.173 s | 1.08x |
-| fib | 0.533 s | 0.418 s | 0.738 s | 1.27x |
-| collatz | 0.334 s | 0.254 s | 0.451 s | 1.31x |
-| sieve | 0.185 s | 0.139 s | 0.181 s | 1.33x |
+| matrix | 0.022 s | 0.092 s | 0.128 s | 0.24x |
+| sieve | 0.141 s | 0.133 s | 0.145 s | 1.06x |
+| mandelbrot | 0.157 s | 0.145 s | 0.163 s | 1.09x |
+| fib | 0.499 s | 0.425 s | 0.747 s | 1.17x |
+| collatz | 0.338 s | 0.254 s | 0.456 s | 1.33x |
 
 `matrix` is faster because Tuktuk recognizes loops such as `c[a + j] += x * b[d + j]` and runs them with
 AVX2. The Rust program is written with the same indexed loops. Rewritten with iterators it takes 0.035 s,
 and 0.020 s when Rust may use AVX2 as well.
 
-A larger program with seven algorithms, [city.tuk](bench/city/city.tuk), takes 0.188 s, compared with 0.145 s
+A larger program with seven algorithms, [city.tuk](bench/city/city.tuk), takes 0.178 s, compared with 0.146 s
 in Rust. Run `python bench/city/run.py` to repeat it.
 
 ## Known limits

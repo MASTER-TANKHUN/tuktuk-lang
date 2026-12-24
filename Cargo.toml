@@ -9,3 +9,5 @@ license = "MIT"
 
 [profile.release]
 strip = true
+# A quarter less exe. A panic is a mistake in the compiler, and ends the program either way.
+panic = "abort"

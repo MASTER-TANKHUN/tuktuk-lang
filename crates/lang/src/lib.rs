@@ -77,6 +77,8 @@ fn execute(file: &str, source: &str, profiling: bool) -> Result<(), Vec<Error>> 
             runtime::flush();
             profile::finish(file, &program, &names, check, jit);
         } else {
+            // The program can use this memory while it runs.
+            drop(program);
             compiled.run();
             memory::give_back_spares();
             runtime::flush();

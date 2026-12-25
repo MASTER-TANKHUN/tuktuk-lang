@@ -295,7 +295,9 @@ pub fn written_text(text: &str) -> i64 {
 
 /// After the program has ended.
 pub fn free_written() {
-    WRITTEN.take().into_iter().for_each(|text| free_text(text));
+    for text in WRITTEN.take() {
+        free_text(text);
+    }
 }
 
 fn with_text<R>(handle: i64, read: impl FnOnce(&str) -> R) -> R {
@@ -623,7 +625,13 @@ pub extern "C" fn free_nested(list: i64, tag: i64) {
             let list = List::from(list);
             for &(offset, tag) in &inside {
                 let values = (0..list.len()).map(|i| *list.items::<u8>().add(i * size + offset).cast::<i64>());
-                if tag == TEXT { values.for_each(|text| free_text(text)) } else { todo.extend(values.map(|list| (list, tag))) }
+                if tag == TEXT {
+                    for text in values {
+                        free_text(text);
+                    }
+                } else {
+                    todo.extend(values.map(|list| (list, tag)));
+                }
             }
             list.free(size);
         }

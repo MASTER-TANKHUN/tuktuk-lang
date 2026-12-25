@@ -405,12 +405,15 @@ aren't errors of this kind: they still stop it.
 | `min(a, b)`, `max(a, b)` | The lower or higher of two ints or two floats |
 | `abs(number)` | The int or float without its sign |
 | `int(float)` | The whole part: `int(3.9)` is 3 |
+| `int(text)`, `float(text)` | The number that is written there. Anything else is an error, a space too, so it needs `try` or `else` |
 | `float(int)` | The same number as a float |
 | `sqrt(float)` | Square root |
 | `clock()` | Seconds since its first call, as a float |
 
 ```tuktuk
 print(int(3.9) + len("abc"))
+print(int("12") else 0)
+print(float("a dozen") else 0.5)
 print(sqrt(float(16)))
 print(str(5) + "!")
 print(max(abs(-3), 2))
@@ -423,6 +426,8 @@ print(stack)
 
 ```output
 6
+12
+0.5
 4.0
 5!
 3

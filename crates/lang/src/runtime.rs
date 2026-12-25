@@ -317,15 +317,90 @@ pub fn free_written() {
 }
 
 fn with_text<R>(handle: i64, read: impl FnOnce(&str) -> R) -> R {
+    // SAFETY: every text was made from whole pieces of UTF-8.
+    with_bytes(handle, |bytes| read(unsafe { std::str::from_utf8_unchecked(bytes) }))
+}
+
+fn with_bytes<R>(handle: i64, read: impl FnOnce(&[u8]) -> R) -> R {
     if is_long(handle) {
         let text = handle as *const TextHeader;
-        // SAFETY: the place this handle came from still uses the text, which was made from whole
-        // pieces of UTF-8 and doesn't change meanwhile.
-        return read(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(text.add(1).cast(), (*text).len)) });
+        // SAFETY: the place this handle came from still uses the text, which doesn't change meanwhile.
+        return read(unsafe { std::slice::from_raw_parts(text.add(1).cast(), (*text).len) });
     }
     let bytes = handle.to_le_bytes();
-    let end = 1 + usize::from(bytes[0] / 2);
-    read(std::str::from_utf8(&bytes[1..end]).expect("a complete short text"))
+    read(&bytes[1..=usize::from(bytes[0] / 2)])
+}
+
+/// Reads a whole number, written as in a program but without `_`. Gives an error or 0.
+///
+/// Only `-` and digits: spaces, `+` and digits of other languages are an error, so that nobody
+/// wonders later what was accepted.
+pub extern "C" fn read_int(text: i64, place: *mut i64, line: i64) -> i64 {
+    // Nearly every number: up to 18 digits always fit.
+    let short = with_bytes(text, |bytes| {
+        let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+        if digits.is_empty() || digits.len() > 18 || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let number = digits.iter().fold(0, |number, digit| 10 * number + i64::from(digit - b'0'));
+        Some(if digits.len() < bytes.len() { -number } else { number })
+    });
+    if let Some(number) = short {
+        // SAFETY: compiled code gives eight bytes of its stack.
+        unsafe { *place = number };
+        return 0;
+    }
+    with_text(text, |text| {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if !is_digits(digits) {
+            return no_number(text, "a whole number", line);
+        }
+        let Ok(number) = text.parse() else { return new_error(&format!("`{}` is too big for an int", start_of(text)), line) };
+        // SAFETY: as above.
+        unsafe { *place = number };
+        0
+    })
+}
+
+/// The same for a float: `2`, `-0.5` or `1.5e10`.
+pub extern "C" fn read_float(text: i64, place: *mut f64, line: i64) -> i64 {
+    with_text(text, |text| {
+        let number = text.strip_prefix('-').unwrap_or(text);
+        let (number, power) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+        let (whole, part) = number.split_once('.').unwrap_or((number, "0"));
+        if ![whole, part, power.strip_prefix(['-', '+']).unwrap_or(power)].into_iter().all(is_digits) {
+            return no_number(text, "a number", line);
+        }
+        let number: f64 = text.parse().expect("the parts were checked");
+        if number.is_infinite() {
+            return new_error(&format!("`{}` is too big for a float", start_of(text)), line);
+        }
+        // SAFETY: as in `read_int`.
+        unsafe { *place = number };
+        0
+    })
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn new_error(message: &str, line: i64) -> i64 {
+    ERROR_LINE.store(line, Ordering::Relaxed);
+    new_text([message, ""])
+}
+
+fn no_number(text: &str, kind: &str, line: i64) -> i64 {
+    let reason = if text.trim() != text && !text.trim().is_empty() { ", there is a space around it" } else { "" };
+    new_error(&format!("`{}` isn't {kind}{reason}", start_of(text)), line)
+}
+
+/// Enough of a text to recognize it.
+fn start_of(text: &str) -> String {
+    match text.char_indices().nth(40) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// One more place uses this text.

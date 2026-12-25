@@ -955,3 +955,32 @@ fn try_frees_what_was_half_done() {
         prints(&source, "[\"the first one there is\"]\ntrue");
     }
 }
+
+#[test]
+fn text_becomes_a_number_or_an_error() {
+    for text in ["0", "7", "-7", "007", "-0", "9223372036854775807", "-9223372036854775808", "1234567890123", "999999999999999999", "-999999999999999999", "1000000000000000000", "00000000000000000000000042"] {
+        prints(&format!("print(try int(\"{text}\"))"), &text.parse::<i64>().unwrap().to_string());
+    }
+    for text in ["", "-", "--1", "+1", "1_000", "1.0", "12a", "0x10", "\u{e51}\u{e52}", "1\\n", "a text that is longer than seven"] {
+        prints(&format!("print(int(\"{text}\") else -5)\nprint(float(\"{}\") else -5)", text.replace("1.0", "1.").replace("12a", ".5")), "-5\n-5.0");
+    }
+    for (text, value) in [("2", "2.0"), ("-0.5", "-0.5"), ("1.5e10", "15000000000.0"), ("1E-3", "0.001"), ("12e+1", "120.0"), ("0.1", "0.1"), ("1e-999", "0.0"), ("123456789012345678901234567890", "1.2345678901234568e29")] {
+        prints(&format!("print(try float(\"{text}\"))"), value);
+    }
+    for text in ["nan", "inf", "1e", "1e+", "e5", "1.e5", "1 "] {
+        prints(&format!("print(float(\"{text}\") else 0.25)"), "0.25");
+    }
+    // The reason says what was there.
+    let say = "fn whole(s: text) -> text { let n = int(s) else problem { return problem }; return str(n) }\nfn part(s: text) -> text { let n = float(s) else problem { return problem }; return str(n) }\n";
+    for (call, expected) in [("whole(\"12\")", "12"), ("whole(\"x\")", "`x` isn't a whole number"), ("whole(\"\")", "`` isn't a whole number"), ("whole(\" 12\")", "` 12` isn't a whole number, there is a space around it"), ("whole(\"9223372036854775808\")", "`9223372036854775808` is too big for an int"), ("part(\"1e999\")", "`1e999` is too big for a float"), ("part(\"half\")", "`half` isn't a number"), ("whole(\"ข้อความที่ยาวมากกว่าสี่สิบตัวอักษรแน่นอนเลยนะครับผม\")", "`ข้อความที่ยาวมากกว่าสี่สิบตัวอักษรแน่นอน...` isn't a whole number")] {
+        let o = tuktuk("run", &format!("{say}print({call})"));
+        if call.contains("ข้อ") { assert!(o.out.starts_with("`ข้อความ") && o.out.contains("...` isn't"), "{}", o.out) } else { assert_eq!(o.out.trim_end(), expected) }
+    }
+    fails("let n = 1\nlet s = \"many\"\nprint(\n  try int(s))", &["stopped-by-error", "`many` isn't a whole number", ".tuk:4"]);
+    fails("print(int(\"5\"))", &["unhandled-error", "`int` can fail"]);
+    fails("print(int(5.5) else 0)", &["cannot-fail", "`int` can't fail"]);
+    fails("print(float(3) else 0)", &["cannot-fail"]);
+    fails("print(int(true))", &["type-mismatch", "a float or text"]);
+    fails("print(float(1.5))", &["type-mismatch", "already a float"]);
+    prints("var total = 0\nfor word in [\"1\", \"x\", \"30\" + \"0\"] {\n  total += int(word + \"\") else { continue }\n}\nprint(total)", "301");
+}

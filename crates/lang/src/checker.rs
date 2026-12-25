@@ -131,8 +131,8 @@ pub const BUILTINS: [(&str, Builtin, &str); 13] = [
     ("min", Builtin::Min, "min(a, b) -> the lower number"),
     ("max", Builtin::Max, "max(a, b) -> the higher number"),
     ("abs", Builtin::Abs, "abs(number) -> the number without its sign"),
-    ("int", Builtin::Int, "int(float) -> int"),
-    ("float", Builtin::Float, "float(int) -> float"),
+    ("int", Builtin::Int, "int(float) -> int, or int(text) -> int or error"),
+    ("float", Builtin::Float, "float(int) -> float, or float(text) -> float or error"),
     ("sqrt", Builtin::Sqrt, "sqrt(float) -> float"),
     ("clock", Builtin::Clock, "clock() -> float"),
 ];
@@ -140,6 +140,11 @@ pub const BUILTINS: [(&str, Builtin, &str); 13] = [
 /// `error(...)` isn't among them, because it isn't a value.
 fn is_builtin(name: &str) -> bool {
     name == "error" || BUILTINS.iter().any(|(builtin, ..)| *builtin == name)
+}
+
+/// Reading a number from text is the only thing built in that can fail.
+pub fn can_fail(call: &TKind) -> bool {
+    matches!(call, TKind::Builtin(Builtin::Int | Builtin::Float, args) if args[0].ty == Type::Text)
 }
 
 /// Far more than anyone writes. Cranelift stops at 65,535 values that live through a loop, and a
@@ -292,8 +297,8 @@ struct Checker<'a> {
     caught: Option<Span>,
     /// Whether the last call that was `caught` can fail at all.
     can_fail: bool,
-    /// The place of a call that an `Attempt` makes first.
-    given: Option<Span>,
+    /// The place of a call that an `Attempt` makes first, and the type it gives.
+    given: Option<(Span, Type)>,
     errors: Vec<Error>,
 }
 
@@ -561,7 +566,7 @@ impl<'a> Checker<'a> {
             Ok(failed)
         })?;
         let call = self.fallible(value, None, "else")?;
-        self.given = Some(value.span.clone());
+        self.given = Some((value.span.clone(), call.ty.clone()));
         let then = self.statement(stmt)?;
         if let StmtKind::Define { name, .. } = &stmt.kind
             && !always_leaves(&failed)
@@ -768,8 +773,7 @@ impl<'a> Checker<'a> {
                 return self.binary(*op, left, right, &expr.span);
             }
             ExprKind::Call(name, args) => {
-                if self.given.take_if(|span| *span == expr.span).is_some() {
-                    let ty = self.signatures[name.as_str()].1.returns.clone();
+                if let Some((_, ty)) = self.given.take_if(|(span, _)| *span == expr.span) {
                     return Ok(TExpr { ty, kind: TKind::Given, line });
                 }
                 return self.call(name, args, &expr.span);
@@ -948,7 +952,9 @@ impl<'a> Checker<'a> {
             return Err(Error::new("error-not-returned", span, "an error isn't a value, it only goes right after `return`"));
         }
         if let Some((_, builtin, usage)) = BUILTINS.iter().find(|(builtin, ..)| *builtin == name) {
-            return self.builtin(*builtin, name, usage, args, span);
+            let call = self.builtin(*builtin, name, usage, args, span)?;
+            let fails = can_fail(&call.kind);
+            return self.handled(call, name, fails, caught, span);
         }
         if let Some(def) = self.structs.get(name).copied() {
             return self.construct(def, args, span);
@@ -963,19 +969,25 @@ impl<'a> Checker<'a> {
         })?;
         let args = args.iter().zip(&function.params).map(|(arg, param)| self.argument(name, arg, param));
         let args = args.collect::<Result<Vec<_>>>()?;
+        let call = TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line };
+        self.handled(call, name, function.fails, caught, span)
+    }
+
+    /// Makes sure that something handles the error of a call.
+    fn handled(&mut self, call: TExpr, name: &str, fails: bool, caught: bool, span: &Span) -> Result<TExpr> {
         if caught {
-            self.can_fail = function.fails;
-        } else if function.fails {
+            self.can_fail = fails;
+        } else if fails {
             let pass_on = match self.returns {
                 None => format!("`try {name}(...)` to stop the program with the error, "),
                 Some((_, true)) => format!("`try {name}(...)` to pass the error on, "),
                 Some((_, false)) => String::new(),
             };
-            let other = if function.returns == Type::Nothing { "`else { }` when it doesn't matter" } else { "`else` and a value to use then" };
+            let other = if call.ty == Type::Nothing { "`else { }` when it doesn't matter" } else { "`else` and a value to use then" };
             return Err(Error::new("unhandled-error", span, format!("`{name}` can fail, and nothing here says what happens then"))
                 .hint(format!("write {pass_on}`{name}(...) else problem {{ ... }}`, or {other}")));
         }
-        Ok(TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line })
+        Ok(call)
     }
 
     fn argument(&mut self, function: &str, arg: &Expr, param: &Param) -> Result<TExpr> {
@@ -1105,15 +1117,24 @@ impl<'a> Checker<'a> {
                     let error = Error::new("type-mismatch", &args[0].span, "this is already an int");
                     return Err(error.hint("use it without `int(...)`"));
                 }
-                if value.ty != Type::Float {
-                    let message = format!("`int` needs a float, but this is {}", value.ty);
+                if !matches!(value.ty, Type::Float | Type::Text) {
+                    let message = format!("`int` needs a float or text, but this is {}", value.ty);
                     return Err(Error::new("type-mismatch", &args[0].span, message));
                 }
                 values.push(value);
                 Type::Int
             }
             Builtin::Float => {
-                values.push(self.value_of(&args[0], &Type::Int)?);
+                let value = self.value(&args[0], None)?;
+                if value.ty == Type::Float {
+                    let error = Error::new("type-mismatch", &args[0].span, "this is already a float");
+                    return Err(error.hint("use it without `float(...)`"));
+                }
+                if !matches!(value.ty, Type::Int | Type::Text) {
+                    let message = format!("`float` needs an int or text, but this is {}", value.ty);
+                    return Err(Error::new("type-mismatch", &args[0].span, message));
+                }
+                values.push(value);
                 Type::Float
             }
             Builtin::Sqrt => {

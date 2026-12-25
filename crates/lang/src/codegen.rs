@@ -57,13 +57,15 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 22] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 24] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
         ("stop", runtime::stop as *const u8, &[i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
         ("join", runtime::join as *const u8, &[i, i], Some(i)),
         ("same_text", runtime::same_text as *const u8, &[i, i], Some(i)),
+        ("read_int", runtime::read_int as *const u8, &[i, i, i], Some(i)),
+        ("read_float", runtime::read_float as *const u8, &[i, i, i], Some(i)),
         ("text_len", runtime::text_len as *const u8, &[i], Some(i)),
         ("share_text", runtime::share_text as *const u8, &[i], Some(i)),
         ("free_text", runtime::free_text as *const u8, &[i], None),
@@ -1809,9 +1811,23 @@ impl Generator<'_> {
 
     /// A call that can fail: its values, and the error or 0.
     fn fallible(&mut self, call: &TExpr) -> (Vec<Value>, Value) {
-        let TKind::Call(index, args) = &call.kind else { unreachable!("nothing else can fail") };
-        let (values, error) = self.call_user(*index, args, &call.ty);
-        (values, error.expect("the checker asked"))
+        match &call.kind {
+            TKind::Call(index, args) => {
+                let (values, error) = self.call_user(*index, args, &call.ty);
+                (values, error.expect("the checker asked"))
+            }
+            TKind::Builtin(builtin, args) => {
+                let text = self.expr(&args[0]);
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                let place = self.b.ins().stack_addr(types::I64, slot, 0);
+                let line = self.int(call.line.into());
+                let read = if *builtin == Builtin::Int { "read_int" } else { "read_float" };
+                let error = self.call_runtime(read, &[text, place, line]).expect("returns an error or 0");
+                self.free_temporary(&args[0], &[text]);
+                (vec![self.b.ins().stack_load(types::I64, machine_type(&call.ty), slot, 0)], error)
+            }
+            _ => unreachable!("nothing else can fail"),
+        }
     }
 
     /// `try call`

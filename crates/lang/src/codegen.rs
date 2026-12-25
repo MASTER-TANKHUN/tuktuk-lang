@@ -125,9 +125,11 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let in_place: Vec<&[bool]> = program.functions.iter().map(|function| &function.in_place[..]).collect();
     let mut context = module.make_context();
     let mut builder_context = FunctionBuilderContext::new();
-    let definitions = program.functions.iter().zip(function_ids.iter().zip(signatures));
-    for (index, (function, (id, (_, signature)))) in definitions.enumerate() {
-        context.func.signature = signature;
+    // The bodies that go right where they are called, by function.
+    let mut small: HashMap<u32, Function> = HashMap::new();
+    for index in callees_first(&program.functions) {
+        let (function, id) = (&program.functions[index], function_ids[index]);
+        context.func.signature = signatures[index].1.clone();
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
         let mut region = |user_id, description| {
             let data = AliasRegionData { user_id, description: std::borrow::Cow::Borrowed(description) };
@@ -159,23 +161,39 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             shorter: Vec::new(),
             facts: Facts::default(),
             divided: HashSet::new(),
+            calls: Vec::new(),
             headers,
             items,
         };
-        generator.function(function, lowest_stack, index == program.main);
+        let (stack_check, begin) = generator.function(function, lowest_stack, index == program.main);
+        let calls = std::mem::take(&mut generator.calls);
         let config = generator.module.target_config();
         generator.b.finalize(config);
-        // Only expand small, directly recursive bodies. Keep the entry checks, and
-        // never hold all CLIF bodies or walk the transitive call graph.
-        let f = &context.func;
-        if f.dfg.num_insts() <= 64 && f.dfg.ext_funcs.values().any(|callee| is_self(f, &callee.name, *id)) {
-            let body = f.clone();
-            let mut inliner = SelfInline { id: *id, body: &body, left: 6 };
-            for _ in 0..2 {
-                context.inline(&mut inliner).expect("all calls have checked signatures");
+        let recursive = calls.iter().any(|call| call.function == index);
+        let is_small = context.func.dfg.num_insts() <= SMALL;
+        if is_small {
+            // Whoever it goes into has checked the stack already, and it takes little of it.
+            let skip_check = |f: &mut Function| _ = f.replace(stack_check).jump(begin, &[]);
+            // The main program runs once, so there it would only move its loops somewhere else.
+            if calls.is_empty() && index != program.main {
+                skip_check(&mut context.func);
             }
+            let mut body = context.func.clone();
+            skip_check(&mut body);
+            small.insert(id.as_u32(), body);
         }
-        module.define_function(*id, &mut context).expect("the checker only lets valid programs through");
+        // A small function may be a step of someone else's loop.
+        let once = calls.iter().filter(|call| !(is_small || call.in_loop)).map(|call| call.inst).collect();
+        let mut inliner = InlineSmall { small: &small, once, left: 1024 };
+        // Twice, for a function that calls itself.
+        for _ in 0..if recursive { 2 } else { 1 } {
+            context.inline(&mut inliner).expect("all calls have checked signatures");
+        }
+        if recursive {
+            // In another function it would only save the first of its calls.
+            small.remove(&id.as_u32());
+        }
+        module.define_function(id, &mut context).expect("the checker only lets valid programs through");
         module.clear_context(&mut context);
     }
     module.finalize_definitions().expect("every function is defined");
@@ -186,25 +204,49 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     Compiled { module: Some(module), main }
 }
 
-fn is_self(f: &Function, name: &ExternalName, id: FuncId) -> bool {
-    let ExternalName::User(key) = name else { return false };
-    let target = &f.params.user_named_funcs()[*key];
-    target.namespace == 0 && target.index == id.as_u32()
+/// Every function after those it calls, except in a circle.
+fn callees_first(functions: &[TFunction]) -> Vec<usize> {
+    fn add(index: usize, functions: &[TFunction], seen: &mut [bool], order: &mut Vec<usize>) {
+        if !std::mem::replace(&mut seen[index], true) {
+            each_expr(&functions[index].body, &mut |expr| {
+                if let TKind::Call(callee, _) = expr.kind {
+                    add(callee, functions, seen, order);
+                }
+            });
+            order.push(index);
+        }
+    }
+    let mut order = Vec::new();
+    let mut seen = vec![false; functions.len()];
+    (0..functions.len()).for_each(|index| add(index, functions, &mut seen, &mut order));
+    order
 }
 
-struct SelfInline<'a> {
-    id: FuncId,
-    body: &'a Function,
+fn user_function(f: &Function, name: &ExternalName) -> Option<u32> {
+    let ExternalName::User(key) = name else { return None };
+    let target = &f.params.user_named_funcs()[*key];
+    (target.namespace == 0).then_some(target.index)
+}
+
+/// How many instructions a function can have to be written where it is called.
+const SMALL: usize = 160;
+
+struct InlineSmall<'a> {
+    small: &'a HashMap<u32, Function>,
+    /// The calls that run once, where it would only take longer to compile.
+    once: HashSet<Inst>,
+    /// How many instructions may still come in.
     left: usize,
 }
 
-impl Inline for SelfInline<'_> {
-    fn inline(&mut self, caller: &Function, _: Inst, _: Opcode, callee: FuncRef, _: &[Value]) -> InlineCommand<'_> {
-        if self.left == 0 || !is_self(caller, &caller.dfg.ext_funcs[callee].name, self.id) {
+impl Inline for InlineSmall<'_> {
+    fn inline(&mut self, caller: &Function, call: Inst, _: Opcode, callee: FuncRef, _: &[Value]) -> InlineCommand<'_> {
+        let body = user_function(caller, &caller.dfg.ext_funcs[callee].name).and_then(|id| self.small.get(&id));
+        let Some(body) = body.filter(|body| body.dfg.num_insts() <= self.left && !self.once.contains(&call)) else {
             return InlineCommand::KeepCall;
-        }
-        self.left -= 1;
-        InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(self.body), visit_callee: false }
+        };
+        self.left -= body.dfg.num_insts();
+        InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(body), visit_callee: false }
     }
 }
 
@@ -258,6 +300,13 @@ struct Owned {
     may_be_gone: bool,
 }
 
+/// A call from one function of the program to another.
+struct UserCall {
+    inst: Inst,
+    function: usize,
+    in_loop: bool,
+}
+
 struct Generator<'a> {
     b: FunctionBuilder<'a>,
     module: &'a mut JITModule,
@@ -295,6 +344,7 @@ struct Generator<'a> {
     facts: Facts,
     /// Each pair of variables where the function divides the first by the second.
     divided: HashSet<(usize, usize)>,
+    calls: Vec<UserCall>,
     /// Where `continue` and `break` go, and how many blocks were open around the loop, innermost
     /// last.
     loops: Vec<(Block, Block, usize)>,
@@ -367,17 +417,11 @@ impl Row {
     }
 }
 
-fn find_divisions(body: &[TStmt], divided: &mut HashSet<(usize, usize)>) {
+fn each_expr<'e>(body: &'e [TStmt], see: &mut dyn FnMut(&'e TExpr)) {
     for stmt in body {
         let (parts, bodies) = stmt.parts();
-        for part in parts {
-            part.visit(&mut |expr| {
-                if let TKind::Binary(Op::Div, l, r) = &expr.kind && let (TKind::Local(l), TKind::Local(r)) = (&l.kind, &r.kind) {
-                    divided.insert((*l, *r));
-                }
-            });
-        }
-        bodies.into_iter().for_each(|body| find_divisions(body, divided));
+        parts.into_iter().for_each(|part| part.visit(&mut |expr| see(expr)));
+        bodies.into_iter().for_each(|body| each_expr(body, see));
     }
 }
 
@@ -431,7 +475,8 @@ impl Survey {
 }
 
 impl Generator<'_> {
-    fn function(&mut self, function: &TFunction, lowest_stack: usize, is_main: bool) {
+    /// Gives the jump that checks the stack, and where it goes when there is enough.
+    fn function(&mut self, function: &TFunction, lowest_stack: usize, is_main: bool) -> (Inst, Block) {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.enter(entry);
@@ -439,6 +484,8 @@ impl Generator<'_> {
         let stack = self.b.ins().get_stack_pointer(types::I64);
         let too_deep = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, stack, lowest_stack as i64);
         self.fail_if(too_deep, Failure::Recursion, function.line, None);
+        let stack_check = self.b.func.layout.last_inst(entry).expect("it was just written");
+        let begin = self.b.current_block().expect("there is always one");
 
         let mut params = self.b.block_params(entry).to_vec().into_iter();
         if matches!(function.returns, Type::Struct(_)) {
@@ -455,7 +502,11 @@ impl Generator<'_> {
             };
             self.set_words(local, &values);
         }
-        find_divisions(&function.body, &mut self.divided);
+        each_expr(&function.body, &mut |expr| {
+            if let TKind::Binary(Op::Div, l, r) = &expr.kind && let (TKind::Local(l), TKind::Local(r)) = (&l.kind, &r.kind) {
+                self.divided.insert((*l, *r));
+            }
+        });
         self.owned.push(Vec::new());
         self.statements(&function.body);
         if function.returns == Type::Nothing {
@@ -470,6 +521,7 @@ impl Generator<'_> {
             self.b.ins().trap(TrapCode::unwrap_user(1));
         }
         self.report_failures();
+        (stack_check, begin)
     }
 
     /// Goes on in this block. Every way into it must exist by now: then Cranelift knows at once
@@ -1170,6 +1222,14 @@ impl Generator<'_> {
         self.b.inst_results(call).first().copied()
     }
 
+    fn call_function(&mut self, index: usize, args: &[Value]) -> Option<Value> {
+        let result = self.call(self.functions[index], args);
+        let block = self.b.current_block().expect("there is always one");
+        let inst = self.b.func.layout.last_inst(block).expect("the call was just written");
+        self.calls.push(UserCall { inst, function: index, in_loop: !self.loops.is_empty() });
+        result
+    }
+
     /// Stops the program when `condition` is true. `details` go into the message.
     fn fail_if(&mut self, condition: Value, failure: Failure, line: u32, details: Option<(Value, Value)>) {
         // One line often has many checks, so those of a kind share the code that reports it.
@@ -1545,11 +1605,11 @@ impl Generator<'_> {
         // Arguments belong to the caller. Restore it even for void and recursive calls.
         let result = if let Some(caller) = self.profile_caller {
             self.profile_switch(index, true);
-            let result = self.call(self.functions[index], &values);
+            let result = self.call_function(index, &values);
             self.profile_switch(caller, false);
             result
         } else {
-            self.call(self.functions[index], &values)
+            self.call_function(index, &values)
         };
         for list in shorter {
             self.may_be_shorter(list);

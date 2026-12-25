@@ -110,7 +110,7 @@ fn find_sources(body: &[TStmt], pass: &mut Pass) {
                 find_sources(then, pass);
                 find_sources(otherwise, pass);
             }
-            TStmt::While(_, body) | TStmt::ForRange { body, .. } => find_sources(body, pass),
+            TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::Attempt { failed: body, .. } => find_sources(body, pass),
             _ => {}
         }
     }
@@ -260,7 +260,10 @@ impl Pass<'_> {
                     self.drop_early(then);
                     self.drop_early(otherwise);
                 }
-                TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::ForEach { body, .. } => self.drop_early(body),
+                TStmt::While(_, body)
+                | TStmt::ForRange { body, .. }
+                | TStmt::ForEach { body, .. }
+                | TStmt::Attempt { failed: body, .. } => self.drop_early(body),
                 TStmt::Set(local, value) if matches!(value.ty, Type::List(_)) && !makes_plain_list(value) => {
                     let (mut used, mut needed) = (Locals::new(), false);
                     uses(value, &mut used);
@@ -274,7 +277,10 @@ impl Pass<'_> {
             }
         }
         let end = body.len();
-        let here = body.iter().filter_map(|stmt| if let TStmt::Let(local, value) = stmt { Some((*local, &value.ty)) } else { None });
+        let here = body.iter().filter_map(|stmt| match if let TStmt::Attempt { then, .. } = stmt { then } else { stmt } {
+            TStmt::Let(local, value) => Some((*local, &value.ty)),
+            _ => None,
+        });
         let owning = here.filter(|(local, ty)| self.owns(ty) && !self.sources.contains_key(local));
         ends.extend(owning.map(|(local, _)| (last[&local] + 1, TStmt::Drop(local))).filter(|(at, _)| *at < end));
         ends.sort_by_key(|(at, _)| *at);
@@ -351,6 +357,18 @@ impl Pass<'_> {
                 self.live = self.returned.clone();
                 value.iter_mut().for_each(|value| self.take(value));
             }
+            TStmt::Fail(error) => {
+                self.live = self.returned.clone();
+                self.take(error);
+            }
+            TStmt::Attempt { call, then, failed } => {
+                let after = self.live.clone();
+                self.block(failed);
+                let other = std::mem::replace(&mut self.live, after);
+                self.statement(then);
+                self.live.extend(other);
+                self.look(call);
+            }
             TStmt::Break => self.live = self.loops.last().expect("the checker requires a loop").1.clone(),
             TStmt::Continue => self.live = self.loops.last().expect("the checker requires a loop").0.clone(),
             TStmt::Drop(_) | TStmt::Empty(_) => unreachable!("only this pass adds them, at the end"),
@@ -414,7 +432,12 @@ impl Pass<'_> {
     fn look(&mut self, expr: &mut TExpr) {
         let plain = !self.owns(&expr.ty);
         match &mut expr.kind {
-            TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) => {}
+            TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) | TKind::Given => {}
+            TKind::Else(call, other) => {
+                // The call gives a new value, so the other one has to be new as well.
+                self.take(other);
+                self.look(call);
+            }
             TKind::Local(local) => {
                 if owns(&self.locals[*local], self.structs) {
                     self.live.insert(*local);

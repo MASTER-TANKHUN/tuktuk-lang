@@ -824,3 +824,81 @@ fn random_arithmetic_matches_rust() {
     }
     prints(&(source + &calls), expected.trim_end());
 }
+
+/// What a call can give besides its value, in every type that has a way of its own back.
+const FAILING: &str = r#"struct Item { name: text, tags: [text] }
+fn whole(n: int) -> int or error { if n < 0 { return error("{n} is below 0") }; return n }
+fn part(n: int) -> float or error { if n < 0 { return error("no part") }; return 0.5 }
+fn yes(n: int) -> bool or error { if n < 0 { return error("no yes") }; return n > 5 }
+fn words(n: int) -> [text] or error { if n < 0 { return error("no words to be found") }; return ["a word that is long"; n] }
+fn item(n: int) -> Item or error {
+  let tags = words(n) else problem { return error("item: {problem}") }
+  return Item(name: "item number {n}", tags: tags)
+}
+fn note(var log: [text], n: int) or error {
+  push(log, "note {n}")
+  if n < 0 { return error("a bad note") }
+}
+"#;
+
+#[test]
+fn a_failed_call_gives_another_value() {
+    let give = |code: &str, expected: &str| prints(&format!("{FAILING}{code}"), expected);
+    give("print(whole(3) else 9)\nprint(whole(-3) else 9)", "3\n9");
+    give("print(part(1) else 2)\nprint(part(-1) else 2)", "0.5\n2.0");
+    give("print(yes(9) else false)\nif (yes(-1) else true) { print(1) } else { print(2) }", "true\n1");
+    give("print(words(1) else [])\nlet spare = [\"spare\"]\nprint(words(-1) else spare)\nprint(spare)", "[\"a word that is long\"]\n[\"spare\"]\n[\"spare\"]");
+    give("print((item(-1) else item(1) else Item(name: \"x\", tags: [])).name)\nprint(item(-1) else Item(name: \"none\", tags: []))", "item number 1\nItem(name: \"none\", tags: [])");
+    // Only worked out when it is needed, and the first one that works ends it.
+    give("fn loud(n: int) -> int { print(\"loud\"); return n }\nprint(whole(1) else loud(2))\nprint(whole(-1) else whole(-2) else loud(3))", "1\nloud\n3");
+    give("print(1 + (whole(-1) else 5) * 2 + (whole(4) else 0))\nprint(\"{whole(-1) else 7}!\")\nlet x = whole(-1) else if (yes(1) else true) { 1 } else { 2 }\nprint(x)", "15\n7!\n2");
+}
+
+#[test]
+fn a_block_runs_when_a_call_fails() {
+    let give = |code: &str, expected: &str| prints(&format!("{FAILING}{code}"), expected);
+    give("for n in -1..2 {\n  let w = whole(n) else problem { print(problem); continue }\n  print(w)\n}", "-1 is below 0\n0\n1");
+    give("fn first(n: int) -> text {\n  let it = item(n) else problem { return problem }\n  return it.name\n}\nprint(first(2))\nprint(first(-2))", "item number 2\nitem: no words to be found");
+    // A variable that is there already keeps its value.
+    give("var n = 5\nn = whole(-1) else { print(n) }\nn += whole(2) else { }\nn += whole(-2) else { }\nprint(n)", "5\n7");
+    give("var w = [\"one that is long enough\"]\nw = words(-1) else { push(w, \"two\") }\nprint(w)\nw = words(1) else { }\nprint(w)", "[\"one that is long enough\", \"two\"]\n[\"a word that is long\"]");
+    give("var it = Item(name: \"a\", tags: [])\nit.tags = words(1) else { }\nit.tags = words(-1) else problem { it.name = problem }\nvar all = [it]\nall[0] = item(-1) else { }\nall[0].tags = words(-1) else { print(\"kept\") }\nprint(all)", "kept\n[Item(name: \"no words to be found\", tags: [\"a word that is long\"])]");
+    // What a function changed before its error stays.
+    give("var log: [text] = []\nnote(var log, 1) else { print(\"never\") }\nnote(var log, -1) else problem { print(problem) }\nnote(var log, -2) else { }\nprint(log)", "a bad note\n[\"note 1\", \"note -1\", \"note -2\"]");
+    give("fn count(var n: int) or error { n += 1; if n > 1 { return error(\"full\") } }\nvar n = 0\nfor i in 0..3 { count(var n) else { } }\nprint(n)", "3");
+    // Only the block needs `old`, so it can't move to `new`.
+    give("var old = [\"a long one that moves\"]\nvar new = old\npush(new, \"b\")\nnote(var new, -1) else { print(old) }\nprint(len(new))", "[\"a long one that moves\"]\n3");
+    // What only one of the two ways has checked isn't known after them.
+    for code in ["let a = whole(1)", "n = whole(1)", "xs[5] = whole(-1)"].iter().zip(["else { print(xs[5]); return 0 }", "else { print(xs[5]) }", "else { }"]).map(|(call, block)| format!("{call} {block}")) {
+        let source = format!("{FAILING}fn f(var xs: [int]) -> int {{\nvar n = 0\n{code}\nreturn n + xs[5]\n}}\nvar xs = [1]\nprint(f(var xs))");
+        fails(&source, &["index-out-of-range", "return n + xs[5]"]);
+    }
+    // The name is only known in the block, and hides nothing after it.
+    give("var log = [\"x\"]\nlet problem = 1\nnote(var log, 1) else problem { print(problem) }\nprint(problem)", "1");
+}
+
+#[test]
+fn errors_are_handled_where_they_happen() {
+    let bad = |code: &str, parts: &[&str]| fails(&format!("{FAILING}{code}"), parts);
+    for code in ["let a = whole(1)", "note(var log, 1)", "print(whole(1))", "let a = whole(1) + 1", "print(whole(whole(1)) else 0)", "let a = whole(1) else whole(2)", "if yes(1) { }", "let l = [whole(1)]"] {
+        bad(&format!("var log = [\"x\"]\n{code}"), &["unhandled-error", "can fail"]);
+    }
+    bad("let a = len(\"x\") else 0", &["cannot-fail", "`len` can't fail"]);
+    bad("let a = 1 + whole(1) else 0", &["cannot-fail", "(read() else 0)"]);
+    bad("let a = 5 else { }", &["cannot-fail"]);
+    bad("var log = [\"x\"]\nprint(note(var log, 1) else 0)", &["no-value", "`else { }`"]);
+    bad("let a = whole(1) else { print(1) }", &["else-must-leave", "no function or loop"]);
+    bad("for i in 0..2 { var a = whole(1) else { if i > 0 { break } } }", &["else-must-leave", "`return`, `break` or `continue`"]);
+    bad("let a = whole(1) else a { print(a) }\nprint(b)", &["else-must-leave", "unknown-name"]);
+    bad("fn f() -> int { return error(\"x\") }", &["error-not-returned", "`-> int or error`"]);
+    bad("fn f() { return error(\"x\") }", &["error-not-returned", "write `or error`"]);
+    bad("let e = error(\"x\")", &["error-not-returned", "isn't a value"]);
+    bad("fn f() or error { return error(5) }", &["type-mismatch", "expected text"]);
+    bad("fn f() -> int or error { }", &["missing-return"]);
+    bad("fn error() { }", &["already-defined"]);
+    // Nothing here could be read in two ways.
+    for (code, part) in [("let a = whole(1) else 0 + 1", "only one value after `else`"), ("let a = whole(1) else 0 == 1", "only one value"), ("if whole(1) else 0 > 1 { }", "put parentheses"), ("while yes(1) else false { }", "put parentheses"), ("let a = whole(1)\nelse 0", "on the line of the call"), ("let a: int or error = 1", "only the result of a function"), ("fn f(a: int or error) { }", "only the result of a function"), ("struct S { a: int or error }", "only the result of a function"), ("fn f() -> int or text { }", "expected `error` after `or`")] {
+        bad(code, &["error[syntax]", part]);
+    }
+    prints(&format!("{FAILING}let error = 4\nprint(error)"), "4");
+}

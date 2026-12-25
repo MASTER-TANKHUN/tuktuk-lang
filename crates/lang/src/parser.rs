@@ -199,11 +199,32 @@ impl Parser<'_> {
             }
         }
         self.expect(")", "after the parameters")?;
-        let returns = if self.accept(Token::Symbol("->")) { self.ty()? } else { Type::Nothing };
-        Ok(Function { name, span, params, returns, body: self.block()? })
+        let returns = if self.accept(Token::Symbol("->")) { self.plain_ty()? } else { Type::Nothing };
+        let fails = self.accept(Token::Key("or"));
+        if fails {
+            if !self.at_name("error") {
+                return Err(self.unexpected("expected `error` after `or`").hint("a function that can fail gives for example `int or error`"));
+            }
+            self.advance();
+        }
+        Ok(Function { name, span, params, returns, fails, body: self.block()? })
     }
 
+    fn at_name(&self, name: &str) -> bool {
+        *self.peek() == Token::Name && &self.source[self.span()] == name
+    }
+
+    /// The type of something that holds a value. An error isn't one: it is handled where it happens.
     fn ty(&mut self) -> Result<Type, Error> {
+        let ty = self.plain_ty()?;
+        if *self.peek() == Token::Key("or") {
+            return Err(Error::new("syntax", &self.span(), "only the result of a function can be `or error`")
+                .hint("say what happens next to the call, for example `let n = read() else 0`"));
+        }
+        Ok(ty)
+    }
+
+    fn plain_ty(&mut self) -> Result<Type, Error> {
         let span = self.span();
         match self.advance() {
             Token::Symbol("[") => {
@@ -231,6 +252,10 @@ impl Parser<'_> {
         if *self.peek() == Token::Symbol("=") {
             return Err(Error::new("assign-in-condition", &self.span(), "`=` changes a variable").hint("use `==` to compare"));
         }
+        if *self.peek() == Token::Key("else") {
+            let error = self.unexpected("expected `{` to start a block");
+            return Err(error.hint("put parentheses around the whole value: `if (ready() else false) { }`"));
+        }
         self.expect("{", "to start a block")
     }
 
@@ -256,6 +281,22 @@ impl Parser<'_> {
     }
 
     fn statement(&mut self) -> Result<Stmt, Error> {
+        let stmt = self.plain_statement()?;
+        let has_value = matches!(stmt.kind, StmtKind::Define { .. } | StmtKind::Assign { .. } | StmtKind::Expr(_));
+        // Anything else after `else` was a value, and is in the statement.
+        if !has_value || !self.accept(Token::Key("else")) {
+            return Ok(stmt);
+        }
+        let problem = if *self.peek() == Token::Name { Some(self.name("the problem")?) } else { None };
+        let span = stmt.span.clone();
+        Ok(Stmt { kind: StmtKind::Handled { stmt: Box::new(stmt), problem, body: self.block()? }, span })
+    }
+
+    fn plain_statement(&mut self) -> Result<Stmt, Error> {
+        if *self.peek() == Token::Key("else") {
+            let error = self.unexpected("expected a statement");
+            return Err(error.hint("put `else` on the line of the call it belongs to, or after the `}` of an `if`"));
+        }
         let start = self.span();
         let Token::Key(key) = *self.peek() else { return self.simple_statement() };
         let kind = match key {
@@ -266,7 +307,7 @@ impl Parser<'_> {
             "if" => self.if_statement()?,
             "while" => {
                 self.advance();
-                StmtKind::While { condition: self.expr()?, body: self.block()? }
+                StmtKind::While { condition: self.before_block()?, body: self.block()? }
             }
             "for" => {
                 self.advance();
@@ -275,14 +316,14 @@ impl Parser<'_> {
                     return Err(self.unexpected("expected `in`").hint("for example `for i in 0..10 { }`"));
                 }
                 let reverse = self.accept(Token::Key("reverse"));
-                let first = self.expr()?;
+                let first = self.before_block()?;
                 let kind = if self.accept(Token::Symbol("..")) {
-                    let to = self.expr()?;
+                    let to = self.before_block()?;
                     // `step` isn't reserved: only this place gives the word a meaning.
-                    let has_step = *self.peek() == Token::Name && &self.source[self.span()] == "step";
+                    let has_step = self.at_name("step");
                     let step = if has_step {
                         self.advance();
-                        Some(self.expr()?)
+                        Some(self.before_block()?)
                     } else {
                         None
                     };
@@ -317,7 +358,7 @@ impl Parser<'_> {
 
     fn if_statement(&mut self) -> Result<StmtKind, Error> {
         self.advance();
-        let condition = self.expr()?;
+        let condition = self.before_block()?;
         let then = self.block()?;
         // `else` may start on the next line.
         let after_block = self.at;
@@ -363,6 +404,36 @@ impl Parser<'_> {
     // ---- expressions
 
     fn expr(&mut self) -> Result<Expr, Error> {
+        let start = self.span().start;
+        let mut last = self.before_block()?;
+        let mut first = Vec::new();
+        while *self.peek() == Token::Key("else") && !self.at_handler() {
+            if first.len() as u32 == MAX_CHAIN {
+                return Err(Error::new("too-complex", &self.span(), "this expression is too long").hint("split it with `let`"));
+            }
+            self.advance();
+            let value = if *self.peek() == Token::Key("if") { self.nested(Self::if_value)? } else { self.unary()? };
+            // `f() else 0 + 1` could mean two things, so it means neither.
+            if (0..6).any(|level| self.operator(level).is_some()) {
+                return Err(self.unexpected("expected only one value after `else`")
+                    .hint("put parentheses around `(call else value)`, or around everything after `else`"));
+            }
+            first.push(std::mem::replace(&mut last, value));
+        }
+        while let Some(call) = first.pop() {
+            last = Expr { kind: ExprKind::Else(Box::new(call), Box::new(last)), span: start..self.previous_end() };
+        }
+        Ok(last)
+    }
+
+    /// `else {` or `else name {`, which belongs to the statement.
+    fn at_handler(&self) -> bool {
+        let next = |n: usize| self.tokens.get(self.at + n).map(|(token, _)| token);
+        next(1) == Some(&Token::Symbol("{")) || next(1) == Some(&Token::Name) && next(2) == Some(&Token::Symbol("{"))
+    }
+
+    /// A value with a block after it. There, one with `else` needs parentheses.
+    fn before_block(&mut self) -> Result<Expr, Error> {
         self.nested(|p| if *p.peek() == Token::Key("if") { p.if_value() } else { p.binary(0) })
     }
 
@@ -371,7 +442,7 @@ impl Parser<'_> {
     fn if_value(&mut self) -> Result<Expr, Error> {
         let start = self.span();
         self.advance();
-        let condition = self.expr()?;
+        let condition = self.before_block()?;
         let then = self.side()?;
         // `else` may start on the next line.
         self.skip_lines();

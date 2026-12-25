@@ -23,6 +23,8 @@ pub struct TFunction {
     pub locals: Vec<Type>,
     pub params: usize,
     pub returns: Type,
+    /// Whether it may give an error instead.
+    pub fails: bool,
     pub body: Vec<TStmt>,
     /// For each parameter, whether it has `var`.
     pub var_params: Vec<bool>,
@@ -49,6 +51,11 @@ pub enum TStmt {
     ForRange { local: usize, from: TExpr, to: TExpr, step: Option<TExpr>, reverse: bool, body: Vec<TStmt> },
     ForEach { local: usize, list: TExpr, body: Vec<TStmt> },
     Return(Option<TExpr>),
+    /// Ends the function with this error.
+    Fail(TExpr),
+    /// Runs `then` with what `call` gives, or `failed` with its error. Exactly one value in each of
+    /// them is `TKind::Given`.
+    Attempt { call: TExpr, then: Box<TStmt>, failed: Vec<TStmt> },
     Break,
     Continue,
     /// Added by `ownership`: nothing needs what this variable owns any more.
@@ -82,6 +89,10 @@ pub enum TKind {
     List(Vec<TExpr>),
     Repeat(Box<TExpr>, Box<TExpr>),
     If(Box<TExpr>, Box<TExpr>, Box<TExpr>),
+    /// What the first one gives, a call that can fail. When it does, the second one.
+    Else(Box<TExpr>, Box<TExpr>),
+    /// What the `Attempt` around this statement just got. Nothing else has it.
+    Given,
     /// An argument for a `var` parameter: always a place that can change.
     Var(Box<TExpr>),
     /// Added by `ownership`: a list taken from a place that keeps its own, so it needs a copy.
@@ -124,6 +135,11 @@ pub const BUILTINS: [(&str, Builtin, &str); 13] = [
     ("clock", Builtin::Clock, "clock() -> float"),
 ];
 
+/// `error(...)` isn't among them, because it isn't a value.
+fn is_builtin(name: &str) -> bool {
+    name == "error" || BUILTINS.iter().any(|(builtin, ..)| *builtin == name)
+}
+
 /// Far more than anyone writes. Cranelift stops at 65,535 values that live through a loop, and a
 /// `for` loop adds a hidden one. A struct counts once for each field.
 const MAX_LOCALS: usize = 10_000;
@@ -136,7 +152,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
     let mut signatures = HashMap::new();
     for (index, function) in program.functions.iter().enumerate() {
         let name = function.name.as_str();
-        if BUILTINS.iter().any(|(builtin, ..)| *builtin == name) {
+        if is_builtin(name) {
             let error = Error::new("already-defined", &function.span, format!("`{name}` is already a built-in function"));
             errors.push(error.hint("pick another name for this function"));
         }
@@ -149,7 +165,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
     let mut structs = HashMap::new();
     for def in &program.structs {
         let name = def.name.as_str();
-        if structs.contains_key(name) || signatures.contains_key(name) || BUILTINS.iter().any(|(b, ..)| *b == name) {
+        if structs.contains_key(name) || signatures.contains_key(name) || is_builtin(name) {
             let error = Error::new("already-defined", &def.span, format!("`{name}` is already defined"));
             errors.push(error.hint("pick another name for one of them"));
             continue;
@@ -176,7 +192,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
     let top_level: HashMap<&str, bool> = top_level.collect();
 
     let lines = Lines::of(source);
-    let new = |returns: Option<Type>, consts| Checker {
+    let new = |returns: Option<(Type, bool)>, consts| Checker {
         lines: &lines,
         consts,
         structs: &structs,
@@ -188,6 +204,9 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         scopes: vec![HashMap::new()],
         loops: 0,
         looping: Vec::new(),
+        caught: None,
+        can_fail: false,
+        given: None,
         errors: Vec::new(),
     };
     let no_consts = HashMap::new();
@@ -208,7 +227,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
 
     let mut functions = Vec::new();
     for function in &program.functions {
-        let (function, mut found) = new(Some(function.returns.clone()), &consts).function(function);
+        let (function, mut found) = new(Some((function.returns.clone(), function.fails)), &consts).function(function);
         functions.push(function);
         errors.append(&mut found);
     }
@@ -226,6 +245,7 @@ pub fn check(program: &Program, source: &str) -> std::result::Result<TProgram, V
         locals: main.locals,
         params: 0,
         returns: Type::Nothing,
+        fails: false,
         body,
         var_params: Vec::new(),
         in_place: Vec::new(),
@@ -258,14 +278,20 @@ struct Checker<'a> {
     signatures: &'a HashMap<&'a str, (usize, &'a Function)>,
     /// Variables outside any function, and whether each could be a `const`.
     top_level: &'a HashMap<&'a str, bool>,
-    /// `None` outside any function.
-    returns: Option<Type>,
+    /// What the function gives, and whether it can fail. `None` outside any function.
+    returns: Option<(Type, bool)>,
     locals: Vec<Type>,
     /// `None` for a name whose definition has a mistake. Using it isn't a second mistake.
     scopes: Vec<HashMap<String, Option<(usize, Origin)>>>,
     loops: u32,
     /// The variables that the loops around this place go through.
     looping: Vec<usize>,
+    /// The place of a call whose error is handled right there.
+    caught: Option<Span>,
+    /// Whether the last call that was `caught` can fail at all.
+    can_fail: bool,
+    /// The place of a call that an `Attempt` makes first.
+    given: Option<Span>,
     errors: Vec<Error>,
 }
 
@@ -290,6 +316,7 @@ impl<'a> Checker<'a> {
             var_params: function.params.iter().map(|param| param.can_change).collect(),
             in_place: Vec::new(),
             returns: function.returns.clone(),
+            fails: function.fails,
             borrowed: HashSet::new(),
             moved: HashSet::new(),
             body,
@@ -395,7 +422,8 @@ impl<'a> Checker<'a> {
                     checked.push(stmt);
                 }
                 Err(error) => {
-                    if let StmtKind::Define { name, .. } = &stmt.kind {
+                    let inner = if let StmtKind::Handled { stmt, .. } = &stmt.kind { stmt } else { stmt };
+                    if let StmtKind::Define { name, .. } = &inner.kind {
                         self.scopes.last_mut().expect("there is always a scope").insert(name.clone(), None);
                     }
                     if !error.is_echo() {
@@ -478,10 +506,19 @@ impl<'a> Checker<'a> {
                 })?
             }
             StmtKind::Return(value) => {
-                let Some(returns) = self.returns.clone() else {
+                let Some((returns, fails)) = self.returns.clone() else {
                     return Err(Error::new("return-outside", &stmt.span, "`return` only works inside a function"));
                 };
                 match value {
+                    Some(Expr { kind: ExprKind::Call(name, args), span }) if name == "error" => {
+                        if !fails {
+                            let hint = if returns == Type::Nothing { "or error".to_string() } else { format!("-> {returns} or error") };
+                            return Err(Error::new("error-not-returned", span, "this function doesn't say that it can fail")
+                                .hint(format!("write `{hint}` after its parameters")));
+                        }
+                        count_args(name, 1, args, span).map_err(|e| e.hint("say what went wrong, for example `error(\"no such file\")`"))?;
+                        TStmt::Fail(self.value_of(&args[0], &Type::Text)?)
+                    }
                     Some(value) if returns == Type::Nothing => {
                         return Err(Error::new("unexpected-return", &value.span, "this function doesn't return a value")
                             .hint("add the type after the parameters, for example `-> int`"));
@@ -494,12 +531,49 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            StmtKind::Handled { stmt: inner, problem, body } => return self.attempt(inner, problem.as_ref(), body),
             StmtKind::Break | StmtKind::Continue if self.loops == 0 => {
                 return Err(Error::new("outside-loop", &stmt.span, "this only works inside a loop"));
             }
             StmtKind::Break => TStmt::Break,
             StmtKind::Continue => TStmt::Continue,
         })
+    }
+
+    /// A statement that goes on in one of two ways, depending on the call that gives its value.
+    fn attempt(&mut self, stmt: &Stmt, problem: Option<&(String, Span)>, body: &[Stmt]) -> Result<TStmt> {
+        let (StmtKind::Define { value, .. } | StmtKind::Assign { value, .. } | StmtKind::Expr(value)) = &stmt.kind else {
+            unreachable!("the parser only accepts these")
+        };
+        let line = self.line(value);
+        let mistakes = self.errors.len();
+        // First, because it can't see the variable that the statement defines.
+        let failed = self.scoped(|c| {
+            let error = TExpr { ty: Type::Text, kind: TKind::Given, line };
+            let first = match problem {
+                Some((name, span)) => TStmt::Let(c.define(name, Type::Text, Origin::Let, span)?, error),
+                None => TStmt::Expr(error),
+            };
+            let mut failed = vec![first];
+            failed.extend(c.statements(body));
+            Ok(failed)
+        })?;
+        let call = self.fallible(value, None)?;
+        self.given = Some(value.span.clone());
+        let then = self.statement(stmt)?;
+        if let StmtKind::Define { name, .. } = &stmt.kind
+            && !always_leaves(&failed)
+            && self.errors.len() == mistakes
+        {
+            let message = format!("`{name}` has no value after this block");
+            let error = Error::new("else-must-leave", &stmt.span, message);
+            return Err(if self.returns.is_none() && self.loops == 0 {
+                error.hint("there is no function or loop to leave here, so give a value: `else 0`")
+            } else {
+                error
+            });
+        }
+        Ok(TStmt::Attempt { call, then: Box::new(then), failed })
     }
 
     fn assign(&mut self, target: &Expr, op: Option<Op>, value: &Expr) -> Result<TStmt> {
@@ -691,7 +765,22 @@ impl<'a> Checker<'a> {
                 let right = self.value(right, None)?;
                 return self.binary(*op, left, right, &expr.span);
             }
-            ExprKind::Call(name, args) => return self.call(name, args, &expr.span),
+            ExprKind::Call(name, args) => {
+                if self.given.take_if(|span| *span == expr.span).is_some() {
+                    let ty = self.signatures[name.as_str()].1.returns.clone();
+                    return Ok(TExpr { ty, kind: TKind::Given, line });
+                }
+                return self.call(name, args, &expr.span);
+            }
+            ExprKind::Else(call, other) => {
+                let call = self.fallible(call, want)?;
+                if call.ty == Type::Nothing {
+                    return Err(Error::new("no-value", &expr.span, "this function doesn't return a value, so there is none to replace")
+                        .hint("write a block instead: `else { }`"));
+                }
+                let other = self.value_of(other, &call.ty)?;
+                (call.ty.clone(), TKind::Else(Box::new(call), Box::new(other)))
+            }
             ExprKind::Index(list, index) => {
                 let (list, index, item) = self.item(list, index)?;
                 (item, TKind::Index(Box::new(list), Box::new(index)))
@@ -739,6 +828,21 @@ impl<'a> Checker<'a> {
             }
         };
         Ok(TExpr { ty, kind, line })
+    }
+
+    /// A call that can fail, in a place that handles its error.
+    fn fallible(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
+        let ExprKind::Call(name, _) = &expr.kind else {
+            return Err(Error::new("cannot-fail", &expr.span, "only a call can fail, and this is more than one")
+                .hint("put `else` right after the call, with parentheses around both: `1 + (read() else 0)`"));
+        };
+        self.caught = Some(expr.span.clone());
+        let call = self.expr(expr, want)?;
+        if self.can_fail {
+            return Ok(call);
+        }
+        Err(Error::new("cannot-fail", &expr.span, format!("`{name}` can't fail, so there is nothing to handle"))
+            .hint(format!("leave out `else` and what comes after it, or give `{name}` a result with `or error`")))
     }
 
     fn item(&mut self, list: &Expr, index: &Expr) -> Result<(TExpr, TExpr, Type)> {
@@ -824,6 +928,11 @@ impl<'a> Checker<'a> {
 
     fn call(&mut self, name: &str, args: &[Expr], span: &Span) -> Result<TExpr> {
         let line = self.lines.line(span.start);
+        // Taken before the arguments, which may handle errors of their own.
+        let caught = self.caught.take_if(|caught| caught == span).is_some();
+        if name == "error" {
+            return Err(Error::new("error-not-returned", span, "an error isn't a value, it only goes right after `return`"));
+        }
         if let Some((_, builtin, usage)) = BUILTINS.iter().find(|(builtin, ..)| *builtin == name) {
             return self.builtin(*builtin, name, usage, args, span);
         }
@@ -840,6 +949,17 @@ impl<'a> Checker<'a> {
         })?;
         let args = args.iter().zip(&function.params).map(|(arg, param)| self.argument(name, arg, param));
         let args = args.collect::<Result<Vec<_>>>()?;
+        if caught {
+            self.can_fail = function.fails;
+        } else if function.fails {
+            return Err(Error::new("unhandled-error", span, format!("`{name}` can fail, and nothing here says what happens then")).hint(
+                if function.returns == Type::Nothing {
+                    format!("write `{name}(...) else problem {{ ... }}`, or `else {{ }}` when it doesn't matter")
+                } else {
+                    format!("write `{name}(...) else` and a value to use then, or `else problem {{ ... }}`")
+                },
+            ));
+        }
         Ok(TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line })
     }
 
@@ -1001,6 +1121,8 @@ impl TStmt {
             TStmt::ForRange { from, to, step, body, .. } => ([from, to].into_iter().chain(step).collect(), vec![body]),
             TStmt::ForEach { list, body, .. } => (vec![list], vec![body]),
             TStmt::Return(value) => (value.iter().collect(), vec![]),
+            TStmt::Fail(value) => (vec![value], vec![]),
+            TStmt::Attempt { call, then, failed } => (vec![call], vec![std::slice::from_ref(&**then), failed]),
             TStmt::Break | TStmt::Continue | TStmt::Drop(_) | TStmt::Empty(_) => (vec![], vec![]),
         }
     }
@@ -1011,9 +1133,9 @@ impl TExpr {
     pub fn visit<'e>(&'e self, see: &mut impl FnMut(&'e TExpr)) {
         see(self);
         match &self.kind {
-            TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) | TKind::Local(_) => {}
+            TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) | TKind::Local(_) | TKind::Given => {}
             TKind::Negate(a) | TKind::Not(a) | TKind::Field(a, _) | TKind::Var(a) | TKind::Copy(a) | TKind::Move(a) => a.visit(see),
-            TKind::Binary(_, a, b) | TKind::Index(a, b) | TKind::Repeat(a, b) => {
+            TKind::Binary(_, a, b) | TKind::Index(a, b) | TKind::Repeat(a, b) | TKind::Else(a, b) => {
                 a.visit(see);
                 b.visit(see);
             }
@@ -1041,6 +1163,7 @@ impl TExpr {
 /// statement: the answer would depend on which part runs first.
 fn changes_once(kind: &StmtKind) -> Result<()> {
     let parts: Vec<&Expr> = match kind {
+        StmtKind::Handled { stmt, .. } => return changes_once(&stmt.kind),
         StmtKind::Define { value, .. } => vec![value],
         StmtKind::Assign { target, value, .. } => vec![target, value],
         StmtKind::Expr(value) | StmtKind::Return(Some(value)) => vec![value],
@@ -1088,7 +1211,7 @@ fn visit<'e>(expr: &'e Expr, see: &mut impl FnMut(&'e Expr)) {
             }
         }
         ExprKind::Negate(a) | ExprKind::Not(a) | ExprKind::Field(a, _) | ExprKind::Named(_, a) | ExprKind::Var(a) => visit(a, see),
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) | ExprKind::Else(a, b) => {
             visit(a, see);
             visit(b, see);
         }
@@ -1180,11 +1303,20 @@ fn both_float(left: &mut TExpr, right: &mut TExpr) {
 
 fn always_returns(body: &[TStmt]) -> bool {
     body.iter().any(|stmt| match stmt {
-        TStmt::Return(_) => true,
+        TStmt::Return(_) | TStmt::Fail(_) => true,
         TStmt::If(_, then, otherwise) => always_returns(then) && always_returns(otherwise),
         // The only other way out of such a loop is a `break`.
         TStmt::While(TExpr { kind: TKind::Bool(true), .. }, body) => !breaks(body),
         _ => false,
+    })
+}
+
+/// Whether nothing after these statements can run, also because of a `break` or `continue`.
+fn always_leaves(body: &[TStmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        TStmt::Break | TStmt::Continue => true,
+        TStmt::If(_, then, otherwise) => always_leaves(then) && always_leaves(otherwise),
+        _ => always_returns(std::slice::from_ref(stmt)),
     })
 }
 
@@ -1193,6 +1325,7 @@ fn breaks(body: &[TStmt]) -> bool {
     body.iter().any(|stmt| match stmt {
         TStmt::Break => true,
         TStmt::If(_, then, otherwise) => breaks(then) || breaks(otherwise),
+        TStmt::Attempt { failed, .. } => breaks(failed),
         _ => false,
     })
 }

@@ -305,6 +305,35 @@ pub const TOPICS: &[Topic] = &[
         wrong: "if true { break }",
         right: "while true { break }",
     },
+    // ---- calls that can fail
+    Topic {
+        name: "unhandled-error",
+        tip: "write `else` after the call, with a value to use then or a block",
+        why: "A function with `or error` may give an error instead of a value. The call has to say what happens then, so that nobody finds out from a wrong result. Write `else { }` when it really doesn't matter.",
+        wrong: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nprint(half(5))",
+        right: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nprint(half(5) else 0)",
+    },
+    Topic {
+        name: "cannot-fail",
+        tip: "leave out `else` and what comes after it",
+        why: "`else` after a value is for when a call gives an error. Only functions with `or error` do. It goes right after that call: in a longer calculation both go in parentheses.",
+        wrong: "fn double(n: int) -> int { return n * 2 }\nprint(double(2) else 0)",
+        right: "fn double(n: int) -> int { return n * 2 }\nprint(double(2))",
+    },
+    Topic {
+        name: "error-not-returned",
+        tip: "write `return error(...)` in a function with `or error`",
+        why: "`error(...)` ends a function that can fail, and says why. It isn't a value, so no variable or list can hold it, and the function has to say `or error` so that its callers know.",
+        wrong: "fn check(age: int) -> int {\n  if age < 0 { return error(\"below 0\") }\n  return age\n}",
+        right: "fn check(age: int) -> int or error {\n  if age < 0 { return error(\"below 0\") }\n  return age\n}",
+    },
+    Topic {
+        name: "else-must-leave",
+        tip: "end the block with `return`, `break` or `continue`, or give a value: `else 0`",
+        why: "When the call fails, the new variable has no value, so nothing after the block could use it. An assignment such as `n = read() else { }` may go on, because `n` keeps the value it had.",
+        wrong: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nfor n in 1..5 {\n  let h = half(n) else problem { print(problem) }\n  print(h)\n}",
+        right: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nfor n in 1..5 {\n  let h = half(n) else problem {\n    print(problem)\n    continue\n  }\n  print(h)\n}",
+    },
     // ---- while the program runs
     Topic {
         name: "divide-by-zero",

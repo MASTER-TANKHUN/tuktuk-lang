@@ -325,6 +325,60 @@ A struct is a value: `let saved = road` keeps its own copy, so changing `road` l
 `saved` as it was. A list of structs keeps them next to each other in memory. `==` doesn't
 compare whole structs; compare the fields that matter.
 
+## Calls that can fail
+
+`or error` after the result says that a function may give an error instead, and `return error(...)`
+gives one, with a text that says why. A function without a result has only `or error`.
+
+```tuktuk
+fn share(total: int, people: int) -> int or error {
+  if people == 0 { return error("nobody to share with") }
+  return total / people
+}
+
+fn book(var seats: int, wanted: int) or error {
+  if wanted > seats { return error("only {seats} left") }
+  seats -= wanted
+}
+
+print(share(12, 0) else 0)
+
+for people in 0..3 {
+  let each = share(12, people) else problem {
+    print("{people} people: {problem}")
+    continue
+  }
+  print(each)
+}
+
+var seats = 3
+book(var seats, 2) else problem { print(problem) }
+book(var seats, 2) else problem { print(problem) }
+book(var seats, 9) else { }
+```
+
+```output
+0
+0 people: nobody to share with
+12
+6
+only 1 left
+```
+
+Every call says what happens when it fails, otherwise `tuktuk check` stops:
+
+- `call else value` uses the value instead. It is only worked out when it is needed, and may be
+  another call: `read(a) else read(b) else ""`.
+- `call else name { ... }` runs the block, with the error's text in `name`. Leave the name out when
+  you don't need it. After `let` and `var` the block has to end with `return`, `break` or
+  `continue`, because there is no value to go on with. After `x = call` it may go on with the old `x`.
+- In a longer calculation, and before a block, put parentheses around both: `1 + (call else 0)`,
+  `if (call else false) { }`.
+
+An error isn't a value: no variable, field or list holds one. What a function changed through `var`
+before its error stays changed. Mistakes in the program itself, such as an index outside a list,
+aren't errors of this kind: they still stop it.
+
 ## Built-in functions
 
 | Function | Gives |
@@ -382,6 +436,9 @@ print(stack)
 | `string`, `str`, `boolean`, `List<int>` | `text`, `text`, `bool`, `[int]` |
 | `#define N 5`, `static final`, a global variable | `const n = 5` outside any function |
 | `null`, `None` | Doesn't exist |
+| `throw`, `raise`, `Err(...)` | `return error("...")` in a function with `or error` |
+| `try`/`catch`, `if err != nil`, `match` on a result | `call else problem { ... }` |
+| `x ?? 0`, `unwrap_or(0)`, `getOrDefault` | `call else 0` |
 | Last expression is the result | Write `return` |
 
 ## When something is wrong

@@ -109,6 +109,11 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
         let params = params.flat_map(|(ty, &can_change)| if can_change { vec![i] } else { words(ty, &structs) });
         let returns = (function.returns != Type::Nothing && out.is_none()).then(|| machine_type(&function.returns));
         let mut signature = signature(&module, out.into_iter().chain(params), returns);
+        if function.fails {
+            // The error, a text, or 0 when there is none. In a register of its own, it costs nearly
+            // nothing.
+            signature.returns.push(AbiParam::new(i));
+        }
         // Windows passes four values in registers. Functions that only call each other can use
         // the way that passes six. Rust calls the main one, so that keeps the usual way.
         if index != program.main {
@@ -123,6 +128,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let function_ids: Vec<FuncId> = signatures.iter().map(declare).collect();
 
     let in_place: Vec<&[bool]> = program.functions.iter().map(|function| &function.in_place[..]).collect();
+    let fails: Vec<bool> = program.functions.iter().map(|function| function.fails).collect();
     let mut context = module.make_context();
     let mut builder_context = FunctionBuilderContext::new();
     // The bodies that go right where they are called, by function.
@@ -150,6 +156,12 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
             profile_caller: profile.then_some(index),
             loops: Vec::new(),
             in_place: &in_place,
+            fails: &fails,
+            failure: function.fails.then(|| match function.returns {
+                Type::Nothing | Type::Struct(_) => Vec::new(),
+                _ => words(&function.returns, &structs),
+            }),
+            given: Vec::new(),
             lenders: Vec::new(),
             borrowed: &function.borrowed,
             moved: &function.moved,
@@ -323,6 +335,12 @@ struct Generator<'a> {
     /// For each function and parameter, whether it is a list that can be passed as it is although
     /// it has `var`.
     in_place: &'a [&'a [bool]],
+    /// For each function, whether it gives an error too.
+    fails: &'a [bool],
+    /// When this one does, the types of the machine values it returns next to it.
+    failure: Option<Vec<types::Type>>,
+    /// What `TKind::Given` is.
+    given: Vec<Value>,
     /// The other `var` parameters, each with where the caller keeps the value. They live in
     /// registers here, and go back when the function ends.
     lenders: Vec<(usize, Value)>,
@@ -532,8 +550,7 @@ impl Generator<'_> {
             if !is_main || cfg!(debug_assertions) {
                 self.free_owned(0);
             }
-            self.give_back();
-            self.b.ins().return_(&[]);
+            self.leave(&[]);
         } else {
             // The checker proved that every path has returned by now.
             self.b.ins().trap(TrapCode::unwrap_user(1));
@@ -1136,22 +1153,47 @@ impl Generator<'_> {
                         let values = self.values(value);
                         self.store_fields(out, 0, &values, &fields);
                         self.free_owned(0);
-                        self.give_back();
-                        self.b.ins().return_(&[]);
+                        self.leave(&[]);
                     }
                     Some(value) => {
                         let value = self.expr(value);
                         self.free_owned(0);
-                        self.give_back();
-                        self.b.ins().return_(&[value]);
+                        self.leave(&[value]);
                     }
                     None => {
                         self.free_owned(0);
-                        self.give_back();
-                        self.b.ins().return_(&[]);
+                        self.leave(&[]);
                     }
                 }
                 self.unreachable_from_here();
+            }
+            TStmt::Fail(error) => {
+                let error = self.expr(error);
+                self.free_owned(0);
+                self.fail_with(error);
+                self.unreachable_from_here();
+            }
+            TStmt::Attempt { call, then, failed } => {
+                let (values, error) = self.fallible(call);
+                let [good, bad] = [(); 2].map(|()| self.b.create_block());
+                self.b.ins().brif(error, bad, &[], good, &[]);
+                self.b.set_cold_block(bad);
+                let known = self.known_facts();
+                self.enter(bad);
+                self.given = vec![error];
+                self.block(failed);
+                let leaves = self.b.is_unreachable();
+                let after = self.b.create_block();
+                self.jump(after, &[]);
+                self.forget(known);
+                self.enter(good);
+                self.given = values;
+                self.statement(then);
+                self.jump(after, &[]);
+                self.enter(after);
+                if !leaves {
+                    self.forget(known);
+                }
             }
             TStmt::Drop(local) => {
                 // A list that a loop uses again in its next round isn't in the block, and stays.
@@ -1177,6 +1219,27 @@ impl Generator<'_> {
                 self.unreachable_from_here();
             }
         }
+    }
+
+    /// Returns these values, without an error.
+    fn leave(&mut self, values: &[Value]) {
+        self.give_back();
+        let mut values = values.to_vec();
+        if self.failure.is_some() {
+            values.push(self.int(0));
+        }
+        self.b.ins().return_(&values);
+    }
+
+    /// Returns an error. Nobody looks at the values next to it.
+    fn fail_with(&mut self, error: Value) {
+        self.give_back();
+        let mut values = Vec::new();
+        for ty in self.failure.clone().expect("the checker only lets a function that can fail get here") {
+            values.push(if ty == types::F64 { self.b.ins().f64const(0.0) } else { self.b.ins().iconst(ty, 0) });
+        }
+        values.push(error);
+        self.b.ins().return_(&values);
     }
 
     /// Every loop: `condition`, then `before`, the body, `step`, and around again. The
@@ -1271,21 +1334,19 @@ impl Generator<'_> {
     }
 
     fn call_runtime(&mut self, name: &str, args: &[Value]) -> Option<Value> {
-        self.call(self.runtime[name], args)
-    }
-
-    fn call(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
-        let function = self.module.declare_func_in_func(id, self.b.func);
-        let call = self.b.ins().call(function, args);
+        let call = self.call(self.runtime[name], args);
         self.b.inst_results(call).first().copied()
     }
 
-    fn call_function(&mut self, index: usize, args: &[Value]) -> Option<Value> {
-        let result = self.call(self.functions[index], args);
-        let block = self.b.current_block().expect("there is always one");
-        let inst = self.b.func.layout.last_inst(block).expect("the call was just written");
+    fn call(&mut self, id: FuncId, args: &[Value]) -> Inst {
+        let function = self.module.declare_func_in_func(id, self.b.func);
+        self.b.ins().call(function, args)
+    }
+
+    fn call_function(&mut self, index: usize, args: &[Value]) -> Vec<Value> {
+        let inst = self.call(self.functions[index], args);
         self.calls.push(UserCall { inst, function: index, in_loop: !self.loops.is_empty() });
-        result
+        self.b.inst_results(inst).to_vec()
     }
 
     /// Stops the program when `condition` is true. `details` go into the message.
@@ -1701,7 +1762,9 @@ impl Generator<'_> {
                 }
                 found.into_iter().map(|value| value.expect("the checker requires every field")).collect()
             }
-            TKind::Call(index, args) => self.call_user(*index, args, &expr.ty),
+            TKind::Call(index, args) => self.call_user(*index, args, &expr.ty).0,
+            TKind::Given => std::mem::take(&mut self.given),
+            TKind::Else(call, other) => self.value_or(call, other),
             TKind::Move(inner) => self.hand_over(inner),
             TKind::Copy(inner) => self.copy_of(inner),
             TKind::Index(list, index) => {
@@ -1731,8 +1794,34 @@ impl Generator<'_> {
         }
     }
 
-    /// The values a user function returns: none, one, or the fields of a struct.
-    fn call_user(&mut self, index: usize, args: &[TExpr], returns: &Type) -> Vec<Value> {
+    /// A call that can fail: its values, and the error or 0.
+    fn fallible(&mut self, call: &TExpr) -> (Vec<Value>, Value) {
+        let TKind::Call(index, args) = &call.kind else { unreachable!("nothing else can fail") };
+        let (values, error) = self.call_user(*index, args, &call.ty);
+        (values, error.expect("the checker asked"))
+    }
+
+    /// `call else other`
+    fn value_or(&mut self, call: &TExpr, other: &TExpr) -> Vec<Value> {
+        let (values, error) = self.fallible(call);
+        let [bad, done] = [(); 2].map(|()| self.b.create_block());
+        let results = words(&call.ty, self.structs).into_iter().map(|ty| self.b.append_block_param(done, ty)).collect();
+        let args = |values: Vec<Value>| values.into_iter().map(BlockArg::Value).collect::<Vec<_>>();
+        self.b.ins().brif(error, bad, &[], done, &args(values));
+        self.b.set_cold_block(bad);
+        let known = self.known_facts();
+        self.enter(bad);
+        self.free(&[error], &Type::Text, false);
+        let other = self.values(other);
+        self.jump(done, &args(other));
+        self.forget(known);
+        self.enter(done);
+        results
+    }
+
+    /// The values a user function returns: none, one, or the fields of a struct. Then its error, if
+    /// it can have one.
+    fn call_user(&mut self, index: usize, args: &[TExpr], returns: &Type) -> (Vec<Value>, Option<Value>) {
         let fields = self.fields(returns);
         let slot = fields.as_ref().map(|fields| {
             let data = StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * fields.len() as u32, 3);
@@ -1758,11 +1847,11 @@ impl Generator<'_> {
             }
         }
         // Arguments belong to the caller. Restore it even for void and recursive calls.
-        let result = if let Some(caller) = self.profile_caller {
+        let mut results = if let Some(caller) = self.profile_caller {
             self.profile_switch(index, true);
-            let result = self.call_function(index, &values);
+            let results = self.call_function(index, &values);
             self.profile_switch(caller, false);
-            result
+            results
         } else {
             self.call_function(index, &values)
         };
@@ -1775,13 +1864,13 @@ impl Generator<'_> {
         for (arg, words) in temporary {
             self.free_temporary(arg, &words);
         }
-        match (fields, slot) {
-            (Some(fields), Some(slot)) => {
-                let load = |(i, ty): (usize, &Type)| self.b.ins().stack_load(types::I64, machine_type(ty), slot, 8 * i as i32);
-                fields.iter().enumerate().map(load).collect()
-            }
-            _ => result.into_iter().collect(),
+        let error = if self.fails[index] { results.pop() } else { None };
+        if let (Some(fields), Some(slot)) = (fields, slot) {
+            // After an error there is nothing in it, but nobody looks at these then.
+            let load = |(i, ty): (usize, &Type)| self.b.ins().stack_load(types::I64, machine_type(ty), slot, 8 * i as i32);
+            results = fields.iter().enumerate().map(load).collect();
         }
+        (results, error)
     }
 
     /// The address of a value that a function may change. An item of a list is changed right
@@ -1930,7 +2019,9 @@ impl Generator<'_> {
                 self.free_temporary(right, &[r]);
                 value
             }
-            TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).first().copied(),
+            TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).0.first().copied(),
+            TKind::Given => return std::mem::take(&mut self.given).first().copied(),
+            TKind::Else(call, other) => self.value_or(call, other)[0],
             TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
             TKind::Index(list, index) if let Some(row) = self.known_row(expr) => {
                 let [bad, good] = [(); 2].map(|()| self.b.create_block());

@@ -109,6 +109,8 @@ pub enum ExprKind {
     Repeat(Box<Expr>, Box<Expr>),
     /// `if condition { value } else { value }`
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `call else value`: the value is for when the call fails.
+    Else(Box<Expr>, Box<Expr>),
 }
 
 pub enum TextPart {
@@ -135,6 +137,8 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    /// `statement else name { ... }`: the block is for when the call that gives its value fails.
+    Handled { stmt: Box<Stmt>, problem: Option<(String, Span)>, body: Vec<Stmt> },
 }
 
 pub struct Param {
@@ -150,6 +154,8 @@ pub struct Function {
     pub span: Span,
     pub params: Vec<Param>,
     pub returns: Type,
+    /// Written with `or error`.
+    pub fails: bool,
     pub body: Vec<Stmt>,
 }
 

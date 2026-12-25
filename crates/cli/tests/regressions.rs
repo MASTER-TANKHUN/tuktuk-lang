@@ -578,3 +578,12 @@ fn an_index_that_is_a_sum_reports_the_first_mistake() {
         assert_eq!((o.out.as_str(), o.err.contains(kind)), (said, true), "{}", o.err);
     }
 }
+
+#[test]
+fn a_list_made_from_the_one_it_replaces() {
+    let row = "struct Row { n: int, xs: [int] }\n";
+    prints("again", &format!("{row}var v = [3, 4]\nv = [len([v, [1]]), Row(n: 3, xs: v).n]\nprint(v)"), "[2, 3]");
+    prints("again", &format!("{row}var v = [3, 4]\nv = [9, Row(n: 3, xs: v).n]\nlet other = [7, 7]\nprint(\"{{v}} {{other}}\")"), "[9, 3] [7, 7]");
+    prints("again", "var v = [1, 2, 3]\nfor i in 0..3 {\nv = [i, len([v, [i, i, i]])]\nlet other = [7, 7, 7]\nprint(\"{v} {other}\")\n}", "[0, 2] [7, 7, 7]\n[1, 2] [7, 7, 7]\n[2, 2] [7, 7, 7]");
+    prints("again", "var v = [true, false]\nv = [v[1]; len([v])]\nprint(v)", "[false]");
+}

@@ -868,14 +868,12 @@ impl Generator<'_> {
             }
             TStmt::Let(local, value) if self.kept.contains(local) => {
                 let var = self.var(*local);
-                let old = self.b.use_var(var);
-                let new = self.plain_list(value, old, false);
+                let new = self.plain_list(value, Some(var), false);
                 self.b.def_var(var, new);
             }
             TStmt::Set(local, value) if makes_plain_list(value) => {
                 let var = self.var(*local);
-                let old = self.b.use_var(var);
-                let new = self.plain_list(value, old, true);
+                let new = self.plain_list(value, Some(var), true);
                 self.b.def_var(var, new);
             }
             TStmt::Let(local, value) | TStmt::Set(local, value) => {
@@ -2005,8 +2003,7 @@ impl Generator<'_> {
                 return self.call_runtime("new_rows", &[count, fill, width, line]);
             }
             TKind::List(_) | TKind::Repeat(..) => {
-                let new = self.int(0);
-                self.plain_list(expr, new, false)
+                self.plain_list(expr, None, false)
             }
             TKind::If(condition, then, otherwise) => {
                 if let Some(value) = self.select(condition, then, otherwise) {
@@ -2027,14 +2024,16 @@ impl Generator<'_> {
         })
     }
 
-    /// A list whose items take one machine value each. `old` is a list to use again, or 0. With
+    /// A list whose items take one machine value each. `again` has a list to use again, or 0. With
     /// `trim` it goes if it is large.
-    fn plain_list(&mut self, expr: &TExpr, old: Value, trim: bool) -> Value {
+    fn plain_list(&mut self, expr: &TExpr, again: Option<Variable>, trim: bool) -> Value {
         let bytes = self.item_type(expr) == Type::Bool;
         let make = if bytes { "new_bytes" } else { "new_list" };
         let line = self.int(expr.line.into());
-        // Only after the items: they may read the old list.
+        // Only after the items: they may read the old list, or take it away.
         let trimmed = |g: &mut Self| {
+            let Some(var) = again else { return g.int(0) };
+            let old = g.b.use_var(var);
             if !trim {
                 return old;
             }

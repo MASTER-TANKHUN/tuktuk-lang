@@ -908,14 +908,31 @@ impl Generator<'_> {
                     && let TKind::Binary(op @ (Op::Add | Op::Sub), old, amount) = &sum.kind
                     && matches!(old.kind, TKind::Local(old) if old == *local)
                     && let TKind::Int(amount) = amount.kind
-                    && !matches!(condition.kind, TKind::Binary(Op::And | Op::Or, ..))
+                    && !matches!(condition.kind, TKind::Binary(Op::Or, ..))
                 {
-                    let flag = self.expr(condition);
+                    // After an `and`, only the last part decides without a branch. The ones before
+                    // it often say whether that part can run at all.
+                    let (first, last) = match &condition.kind {
+                        TKind::Binary(Op::And, first, last) => (Some(&**first), &**last),
+                        _ => (None, condition),
+                    };
+                    let after = first.map(|first| {
+                        let [more, after] = [(); 2].map(|()| self.b.create_block());
+                        let both = self.br_cond(first, more, after);
+                        self.enter(more);
+                        (after, both)
+                    });
+                    let flag = self.expr(last);
                     let (amount, zero) = (self.int(amount), self.int(0));
                     let amount = self.b.ins().select(flag, amount, zero);
                     let old = self.b.use_var(self.var(*local));
                     let new = self.binary(*op, &Type::Int, old, amount, sum.line, None);
                     self.b.def_var(self.var(*local), new);
+                    if let Some((after, both)) = after {
+                        self.jump(after, &[]);
+                        self.enter(after);
+                        self.forget(both);
+                    }
                     return;
                 }
                 if let [TStmt::Set(local, a)] = &then[..] {

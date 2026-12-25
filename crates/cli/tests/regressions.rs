@@ -494,6 +494,13 @@ fn counting_only_fails_when_it_counts() {
     mistakes("count", &format!("{top}var a = top\nif yes {{\na += 1\n}}"), &["result-too-big 6"]);
     mistakes("count", &format!("{top}var a = low\nif yes {{\na -= 1\n}}"), &["result-too-big 6"]);
     mistakes("count", &format!("{top}var a = 1\nlet xs = [1]\nif xs[a] > 0 {{\na += 1\n}}"), &["index-out-of-range 6"]);
+    // After an `and`, the last part only runs when the ones before it are true.
+    let find = "fn next(xs: [int], i: int) -> int { var at = i; if at + 1 < len(xs) and xs[at] >= 0 and xs[at + 1] < xs[at] { at += 1 }; return at }\nlet xs = [5, 3, 4, -1, 0]\n";
+    prints("counting", &format!("{find}for i in 0..5 {{ print(next(xs, i)) }}"), "1\n1\n3\n3\n4");
+    mistakes("counting", &format!("{find}print(next(xs, -1))"), &["index-out-of-range 1"]);
+    mistakes("counting", "var n = 9223372036854775806\nfor i in 0..5 {\nif i > 1 and i % 2 == 0 { n += 1 }\n}", &["result-too-big 3"]);
+    // What the skipped part checked isn't known afterwards.
+    mistakes("counting", "let xs = [1]\nvar n = 0\nif len(xs) > 1 and xs[5] > 0 { n += 1 }\nprint(xs[5])", &["index-out-of-range 4"]);
 }
 
 /// Compiled code remembers what it has calculated and checked. In a debug build it also stops when

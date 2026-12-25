@@ -109,6 +109,8 @@ pub enum ExprKind {
     Repeat(Box<Expr>, Box<Expr>),
     /// `if condition { value } else { value }`
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `try call`: when it fails, so does the function around it.
+    Try(Box<Expr>),
     /// `call else value`: the value is for when the call fails.
     Else(Box<Expr>, Box<Expr>),
 }

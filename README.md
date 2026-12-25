@@ -67,6 +67,7 @@ function call, so the program runs much more slowly than with `run`.
 | Types | `int` (64 bit), `float`, `bool`, `text`, lists such as `[int]`, and `struct` |
 | Variables | `let` can't change, `var` can. `const` is one value the whole file can use. Names can be in any language |
 | Values | A list or struct has one owner, so changing one never changes another. A function changes its caller's value only when both say `var` |
+| Errors | A function with `or error` can fail, and every call to it says what happens then: `try f()`, `f() else 0` or `f() else problem { ... }` |
 | Control | `if`/`else`, `while`, `for i in 0..10`, `for x in list`, `break`, `continue` |
 | Built in | `print` `str` `len` `push` `pop` `swap` `min` `max` `abs` `int` `float` `sqrt` `clock` |
 
@@ -102,7 +103,7 @@ in Rust. Run `python bench/city/run.py` to repeat it.
 
 In this order, because each step needs the ones before it:
 
-1. Errors a program can handle, maps and files.
+1. Maps, files, and functions to work with text.
 2. A limit on memory and time for each task, so one failure doesn't stop the others.
 3. A database engine, written from scratch for Tuktuk.
 4. An HTTP server, and one command to install a program as a Windows service.

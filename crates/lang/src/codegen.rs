@@ -57,8 +57,9 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
     let mut jit = JITBuilder::with_isa(isa.expect("valid settings"), default_libcall_names());
 
     let i = types::I64;
-    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 21] = [
+    let runtime: [(&str, *const u8, &[types::Type], Option<types::Type>); 22] = [
         ("fail", runtime::fail as *const u8, &[i, i, i, i], None),
+        ("stop", runtime::stop as *const u8, &[i], None),
         ("print", runtime::print as *const u8, &[i, i], None),
         ("to_text", runtime::to_text as *const u8, &[i, i], Some(i)),
         ("join", runtime::join as *const u8, &[i, i], Some(i)),
@@ -162,6 +163,7 @@ pub fn compile(program: &TProgram, lowest_stack: usize, profile: bool) -> Compil
                 _ => words(&function.returns, &structs),
             }),
             given: Vec::new(),
+            pending: Vec::new(),
             lenders: Vec::new(),
             borrowed: &function.borrowed,
             moved: &function.moved,
@@ -341,6 +343,9 @@ struct Generator<'a> {
     failure: Option<Vec<types::Type>>,
     /// What `TKind::Given` is.
     given: Vec<Value>,
+    /// What this statement has made so far and still needs. No variable owns it yet, so a `try` that
+    /// ends the function has to free it.
+    pending: Vec<(Vec<Value>, Type)>,
     /// The other `var` parameters, each with where the caller keeps the value. They live in
     /// registers here, and go back when the function ends.
     lenders: Vec<(usize, Value)>,
@@ -1168,7 +1173,10 @@ impl Generator<'_> {
                 self.unreachable_from_here();
             }
             TStmt::Fail(error) => {
+                let line = self.int(error.line.into());
                 let error = self.expr(error);
+                let place = self.int(runtime::ERROR_LINE.as_ptr() as i64);
+                self.b.ins().store(MemFlagsData::trusted(), line, place, 0);
                 self.free_owned(0);
                 self.fail_with(error);
                 self.unreachable_from_here();
@@ -1621,11 +1629,11 @@ impl Generator<'_> {
 
     /// The address of `list[index]`, and the list.
     fn place(&mut self, list: &TExpr, index: &TExpr, ty: &Type, line: u32) -> (Value, Value) {
-        let list = self.expr(list);
+        let (list, from) = (self.expr(list), list);
         let (at, sum) = match self.loose_sum(index).or_else(|| self.loose_difference(index)) {
             Some((at, sum)) if self.known(sum).is_none() => (at, sum),
             fine => {
-                let at = fine.map_or_else(|| self.expr(index), |(at, _)| at);
+                let at = fine.map_or_else(|| self.expr_after(index, from, &[list]), |(at, _)| at);
                 return (self.item_address(list, at, ty, line), list);
             }
         };
@@ -1757,14 +1765,19 @@ impl Generator<'_> {
             TKind::Construct(values) => {
                 // In the order they were written, each into its own place.
                 let mut found = vec![None; fields.len()];
+                let held = self.pending.len();
                 for (field, value) in values {
-                    found[*field] = Some(self.expr(value));
+                    let word = self.expr(value);
+                    self.hold(&[word], &value.ty);
+                    found[*field] = Some(word);
                 }
+                self.pending.truncate(held);
                 found.into_iter().map(|value| value.expect("the checker requires every field")).collect()
             }
             TKind::Call(index, args) => self.call_user(*index, args, &expr.ty).0,
             TKind::Given => std::mem::take(&mut self.given),
             TKind::Else(call, other) => self.value_or(call, other),
+            TKind::Try(call) => self.value_or_leave(call),
             TKind::Move(inner) => self.hand_over(inner),
             TKind::Copy(inner) => self.copy_of(inner),
             TKind::Index(list, index) => {
@@ -1801,6 +1814,48 @@ impl Generator<'_> {
         (values, error.expect("the checker asked"))
     }
 
+    /// `try call`
+    fn value_or_leave(&mut self, call: &TExpr) -> Vec<Value> {
+        let (values, error) = self.fallible(call);
+        let [good, bad] = [(); 2].map(|()| self.b.create_block());
+        self.b.ins().brif(error, bad, &[], good, &[]);
+        self.b.set_cold_block(bad);
+        let known = self.known_facts();
+        self.enter(bad);
+        if self.failure.is_some() {
+            for (values, ty) in self.pending.clone().into_iter().rev() {
+                self.free(&values, &ty, false);
+            }
+            self.free_owned(0);
+            self.fail_with(error);
+        } else {
+            self.call_runtime("stop", &[error]);
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+        }
+        self.forget(known);
+        self.enter(good);
+        values
+    }
+
+    /// Remembers a value while the rest of its statement runs. Whoever asks for this has to cut
+    /// `pending` back to how long it was.
+    fn hold(&mut self, values: &[Value], ty: &Type) {
+        if owns(ty, self.shapes) {
+            self.pending.push((values.to_vec(), ty.clone()));
+        }
+    }
+
+    /// An expression that runs while this statement still needs `before`, which gave `values`.
+    fn expr_after(&mut self, expr: &TExpr, before: &TExpr, values: &[Value]) -> Value {
+        let held = self.pending.len();
+        if !is_place(before) {
+            self.hold(values, &before.ty);
+        }
+        let value = self.expr(expr);
+        self.pending.truncate(held);
+        value
+    }
+
     /// `call else other`
     fn value_or(&mut self, call: &TExpr, other: &TExpr) -> Vec<Value> {
         let (values, error) = self.fallible(call);
@@ -1831,6 +1886,7 @@ impl Generator<'_> {
         let mut lent = Vec::new();
         let mut temporary = Vec::new();
         let mut shorter = Vec::new();
+        let held = self.pending.len();
         for (i, arg) in args.iter().enumerate() {
             match &arg.kind {
                 TKind::Var(list) if self.in_place[index][i] => {
@@ -1842,10 +1898,14 @@ impl Generator<'_> {
                 _ => {
                     let words = self.values(arg);
                     values.extend(&words);
+                    if !is_place(arg) {
+                        self.hold(&words, &arg.ty);
+                    }
                     temporary.push((arg, words));
                 }
             }
         }
+        self.pending.truncate(held);
         // Arguments belong to the caller. Restore it even for void and recursive calls.
         let mut results = if let Some(caller) = self.profile_caller {
             self.profile_switch(index, true);
@@ -1922,6 +1982,19 @@ impl Generator<'_> {
             let tys = self.word_types(&self.locals[local]);
             self.store_fields(lender, 0, &values, &tys);
         }
+    }
+
+    /// The items of a list, one after the other.
+    fn all(&mut self, items: &[TExpr]) -> Vec<Vec<Value>> {
+        let held = self.pending.len();
+        let mut all = Vec::new();
+        for item in items {
+            let words = self.values(item);
+            self.hold(&words, &item.ty);
+            all.push(words);
+        }
+        self.pending.truncate(held);
+        all
     }
 
     /// The words of a new value like the one in this place.
@@ -2007,7 +2080,8 @@ impl Generator<'_> {
                     TKind::Int(n) => Some(n),
                     _ => None,
                 };
-                let [l, r] = [left, right].map(|side| self.expr(side));
+                let l = self.expr(left);
+                let r = self.expr_after(right, left, &[l]);
                 if matches!((&left.kind, &right.kind), (TKind::Local(l), TKind::Local(r)) if *op == Op::Rem && self.divided.contains(&(*l, *r))) {
                     self.learn(Fact::DividesToo(self.term(l), self.term(r)), l);
                 }
@@ -2022,6 +2096,7 @@ impl Generator<'_> {
             TKind::Call(index, args) => return self.call_user(*index, args, &expr.ty).0.first().copied(),
             TKind::Given => return std::mem::take(&mut self.given).first().copied(),
             TKind::Else(call, other) => self.value_or(call, other)[0],
+            TKind::Try(call) => return self.value_or_leave(call).first().copied(),
             TKind::Builtin(builtin, args) => return self.builtin(*builtin, args, expr.line),
             TKind::Index(list, index) if let Some(row) = self.known_row(expr) => {
                 let [bad, good] = [(); 2].map(|()| self.b.create_block());
@@ -2064,7 +2139,7 @@ impl Generator<'_> {
             TKind::List(values) if let Some(fields) = self.fields(&self.item_type(expr)) => {
                 let (len, zero, line) = (self.int(values.len() as i64), self.int(0), self.int(expr.line.into()));
                 // The items run first: they may be calls that take a while or stop the program.
-                let rows: Vec<Vec<Value>> = values.iter().map(|value| self.values(value)).collect();
+                let rows: Vec<Vec<Value>> = self.all(values);
                 let width = self.int(fields.len() as i64);
                 let list = self.call_runtime("new_rows", &[len, zero, width, line])?;
                 if !rows.is_empty() {
@@ -2078,7 +2153,7 @@ impl Generator<'_> {
                 let values = self.values(value);
                 let tys = self.word_types(&value.ty);
                 let fill = self.spill(&values, &tys);
-                let count = self.expr(count);
+                let count = self.expr_after(count, value, &values);
                 let kind = self.int(tag(&value.ty, self.structs));
                 let line = self.int(expr.line.into());
                 let list = self.call_runtime("new_copies", &[count, fill, kind, line]);
@@ -2143,7 +2218,7 @@ impl Generator<'_> {
             TKind::List(values) => {
                 let (len, zero) = (self.int(values.len() as i64), self.int(0));
                 // The items run first: they may be calls that take a while or stop the program.
-                let values: Vec<Value> = values.iter().map(|value| self.expr(value)).collect();
+                let values = self.all(values).concat();
                 let old = trimmed(self);
                 let list = self.call_runtime(make, &[old, len, zero, line]).expect("returns a list");
                 for (i, value) in values.into_iter().enumerate() {

@@ -21,9 +21,9 @@ pub enum Piece {
     Code(Range<usize>),
 }
 
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "and", "break", "const", "continue", "else", "false", "fn", "for", "if", "in", "let", "not", "or", "return",
-    "reverse", "struct", "true", "var", "while",
+    "reverse", "struct", "true", "try", "var", "while",
 ];
 
 /// Longer symbols come first so that `<=` is not read as `<` and `=`.

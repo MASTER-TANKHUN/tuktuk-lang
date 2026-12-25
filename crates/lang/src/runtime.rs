@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::io::{BufWriter, IsTerminal, Stdout, Write, stdout};
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
 
 /// Stack kept free below compiled code, for the functions in this file.
@@ -89,6 +90,21 @@ pub extern "C" fn fail(failure: i64, line: i64, a: i64, b: i64) {
         Failure::FloatToInt => "check that it is below 9.2e18 first, or keep it as a float".to_string(),
         _ => topic(code).tip.to_string(),
     };
+    report(code, &message, &help, line)
+}
+
+/// The line of the last `return error(...)`. No variable holds an error, so there is never more than
+/// one on its way.
+/// shortcut: one for the whole process. A server that runs requests side by side needs one for each.
+pub static ERROR_LINE: AtomicI64 = AtomicI64::new(0);
+
+/// A `try` outside every function got this error.
+pub extern "C" fn stop(error: i64) {
+    let code = "stopped-by-error";
+    with_text(error, |error| report(code, error, topic(code).tip, ERROR_LINE.load(Ordering::Relaxed)))
+}
+
+fn report(code: &str, message: &str, help: &str, line: i64) -> ! {
     flush();
     let program = PROGRAM.lock().expect("nothing panics while holding it");
     let Program { file, source, .. } = program.as_ref().expect("set before the program starts");

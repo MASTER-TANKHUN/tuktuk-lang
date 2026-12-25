@@ -266,6 +266,9 @@ impl Pass<'_> {
                 | TStmt::Attempt { failed: body, .. } => self.drop_early(body),
                 TStmt::Set(local, value) if matches!(value.ty, Type::List(_)) && !makes_plain_list(value) => {
                     let (mut used, mut needed) = (Locals::new(), false);
+                    // A `try` may end the function before there is a new list, and the caller of a
+                    // function with `var` still wants the old one then.
+                    value.visit(&mut |part| needed |= matches!(part.kind, TKind::Try(_)));
                     uses(value, &mut used);
                     used.into_iter().for_each(|other| self.owners(other, &mut |owner| needed |= owner == *local));
                     if !needed {
@@ -433,6 +436,11 @@ impl Pass<'_> {
         let plain = !self.owns(&expr.ty);
         match &mut expr.kind {
             TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) | TKind::Given => {}
+            TKind::Try(call) => {
+                // The function may end here.
+                self.live.extend(&self.returned);
+                self.look(call);
+            }
             TKind::Else(call, other) => {
                 // The call gives a new value, so the other one has to be new as well.
                 self.take(other);

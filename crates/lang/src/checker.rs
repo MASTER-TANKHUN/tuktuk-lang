@@ -89,6 +89,8 @@ pub enum TKind {
     List(Vec<TExpr>),
     Repeat(Box<TExpr>, Box<TExpr>),
     If(Box<TExpr>, Box<TExpr>, Box<TExpr>),
+    /// What this call gives. When it fails, the function ends with the same error.
+    Try(Box<TExpr>),
     /// What the first one gives, a call that can fail. When it does, the second one.
     Else(Box<TExpr>, Box<TExpr>),
     /// What the `Attempt` around this statement just got. Nothing else has it.
@@ -468,7 +470,7 @@ impl<'a> Checker<'a> {
             StmtKind::Assign { target, op, value } => self.assign(target, *op, value)?,
             StmtKind::Expr(expr) => {
                 let checked = self.expr(expr, None)?;
-                if !matches!(expr.kind, ExprKind::Call(..)) {
+                if !matches!(expr.kind, ExprKind::Call(..) | ExprKind::Try(_)) {
                     let error = Error::new("unused-value", &stmt.span, "this value isn't used");
                     return Err(match expr.kind {
                         ExprKind::Binary(Op::Equal, ..) => error.hint("use a single `=` to change a variable"),
@@ -558,7 +560,7 @@ impl<'a> Checker<'a> {
             failed.extend(c.statements(body));
             Ok(failed)
         })?;
-        let call = self.fallible(value, None)?;
+        let call = self.fallible(value, None, "else")?;
         self.given = Some(value.span.clone());
         let then = self.statement(stmt)?;
         if let StmtKind::Define { name, .. } = &stmt.kind
@@ -568,7 +570,7 @@ impl<'a> Checker<'a> {
             let message = format!("`{name}` has no value after this block");
             let error = Error::new("else-must-leave", &stmt.span, message);
             return Err(if self.returns.is_none() && self.loops == 0 {
-                error.hint("there is no function or loop to leave here, so give a value: `else 0`")
+                error.hint("there is no function or loop to leave here, so give a value: `else 0`, or stop the program with `try`")
             } else {
                 error
             });
@@ -772,8 +774,16 @@ impl<'a> Checker<'a> {
                 }
                 return self.call(name, args, &expr.span);
             }
+            ExprKind::Try(call) => {
+                let checked = self.fallible(call, want, "try")?;
+                if matches!(self.returns, Some((_, false))) {
+                    return Err(Error::new("try-not-allowed", &expr.span, "this function doesn't say that it can fail")
+                        .hint("write `or error` after its result, or handle the error here with `else`"));
+                }
+                (checked.ty.clone(), TKind::Try(Box::new(checked)))
+            }
             ExprKind::Else(call, other) => {
-                let call = self.fallible(call, want)?;
+                let call = self.fallible(call, want, "else")?;
                 if call.ty == Type::Nothing {
                     return Err(Error::new("no-value", &expr.span, "this function doesn't return a value, so there is none to replace")
                         .hint("write a block instead: `else { }`"));
@@ -830,11 +840,15 @@ impl<'a> Checker<'a> {
         Ok(TExpr { ty, kind, line })
     }
 
-    /// A call that can fail, in a place that handles its error.
-    fn fallible(&mut self, expr: &Expr, want: Option<&Type>) -> Result<TExpr> {
+    /// A call that can fail, in a place that handles its error with `word`.
+    fn fallible(&mut self, expr: &Expr, want: Option<&Type>, word: &str) -> Result<TExpr> {
         let ExprKind::Call(name, _) = &expr.kind else {
-            return Err(Error::new("cannot-fail", &expr.span, "only a call can fail, and this is more than one")
-                .hint("put `else` right after the call, with parentheses around both: `1 + (read() else 0)`"));
+            let error = Error::new("cannot-fail", &expr.span, format!("`{word}` needs a call that can fail, and this is something else"));
+            return Err(match &expr.kind {
+                ExprKind::Try(_) => error.hint("`try` handles the error already, so use one of the two"),
+                _ if word == "else" => error.hint("put `else` right after the call, with parentheses around both: `1 + (read() else 0)`"),
+                _ => error.hint("write `try` right before the call: `1 + try read()`"),
+            });
         };
         self.caught = Some(expr.span.clone());
         let call = self.expr(expr, want)?;
@@ -842,7 +856,7 @@ impl<'a> Checker<'a> {
             return Ok(call);
         }
         Err(Error::new("cannot-fail", &expr.span, format!("`{name}` can't fail, so there is nothing to handle"))
-            .hint(format!("leave out `else` and what comes after it, or give `{name}` a result with `or error`")))
+            .hint(if word == "try" { "leave out `try`" } else { "leave out `else` and what comes after it" }))
     }
 
     fn item(&mut self, list: &Expr, index: &Expr) -> Result<(TExpr, TExpr, Type)> {
@@ -952,13 +966,14 @@ impl<'a> Checker<'a> {
         if caught {
             self.can_fail = function.fails;
         } else if function.fails {
-            return Err(Error::new("unhandled-error", span, format!("`{name}` can fail, and nothing here says what happens then")).hint(
-                if function.returns == Type::Nothing {
-                    format!("write `{name}(...) else problem {{ ... }}`, or `else {{ }}` when it doesn't matter")
-                } else {
-                    format!("write `{name}(...) else` and a value to use then, or `else problem {{ ... }}`")
-                },
-            ));
+            let pass_on = match self.returns {
+                None => format!("`try {name}(...)` to stop the program with the error, "),
+                Some((_, true)) => format!("`try {name}(...)` to pass the error on, "),
+                Some((_, false)) => String::new(),
+            };
+            let other = if function.returns == Type::Nothing { "`else { }` when it doesn't matter" } else { "`else` and a value to use then" };
+            return Err(Error::new("unhandled-error", span, format!("`{name}` can fail, and nothing here says what happens then"))
+                .hint(format!("write {pass_on}`{name}(...) else problem {{ ... }}`, or {other}")));
         }
         Ok(TExpr { ty: function.returns.clone(), kind: TKind::Call(index, args), line })
     }
@@ -1134,7 +1149,7 @@ impl TExpr {
         see(self);
         match &self.kind {
             TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Text(_) | TKind::Local(_) | TKind::Given => {}
-            TKind::Negate(a) | TKind::Not(a) | TKind::Field(a, _) | TKind::Var(a) | TKind::Copy(a) | TKind::Move(a) => a.visit(see),
+            TKind::Negate(a) | TKind::Not(a) | TKind::Field(a, _) | TKind::Var(a) | TKind::Copy(a) | TKind::Move(a) | TKind::Try(a) => a.visit(see),
             TKind::Binary(_, a, b) | TKind::Index(a, b) | TKind::Repeat(a, b) | TKind::Else(a, b) => {
                 a.visit(see);
                 b.visit(see);
@@ -1210,7 +1225,7 @@ fn visit<'e>(expr: &'e Expr, see: &mut impl FnMut(&'e Expr)) {
                 }
             }
         }
-        ExprKind::Negate(a) | ExprKind::Not(a) | ExprKind::Field(a, _) | ExprKind::Named(_, a) | ExprKind::Var(a) => visit(a, see),
+        ExprKind::Negate(a) | ExprKind::Not(a) | ExprKind::Field(a, _) | ExprKind::Named(_, a) | ExprKind::Var(a) | ExprKind::Try(a) => visit(a, see),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) | ExprKind::Else(a, b) => {
             visit(a, see);
             visit(b, see);

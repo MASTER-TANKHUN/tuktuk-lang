@@ -308,15 +308,15 @@ pub const TOPICS: &[Topic] = &[
     // ---- calls that can fail
     Topic {
         name: "unhandled-error",
-        tip: "write `else` after the call, with a value to use then or a block",
-        why: "A function with `or error` may give an error instead of a value. The call has to say what happens then, so that nobody finds out from a wrong result. Write `else { }` when it really doesn't matter.",
+        tip: "write `try` before the call, or `else` after it",
+        why: "A function with `or error` may give an error instead of a value. The call has to say what happens then, so that nobody finds out from a wrong result: `try` passes the error on, `else` uses another value or runs a block. Write `else { }` when it really doesn't matter.",
         wrong: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nprint(half(5))",
         right: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nprint(half(5) else 0)",
     },
     Topic {
         name: "cannot-fail",
         tip: "leave out `else` and what comes after it",
-        why: "`else` after a value is for when a call gives an error. Only functions with `or error` do. It goes right after that call: in a longer calculation both go in parentheses.",
+        why: "`try` and `else` are for when a call gives an error. Only functions with `or error` do. `else` goes right after that call: in a longer calculation both go in parentheses.",
         wrong: "fn double(n: int) -> int { return n * 2 }\nprint(double(2) else 0)",
         right: "fn double(n: int) -> int { return n * 2 }\nprint(double(2))",
     },
@@ -334,7 +334,21 @@ pub const TOPICS: &[Topic] = &[
         wrong: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nfor n in 1..5 {\n  let h = half(n) else problem { print(problem) }\n  print(h)\n}",
         right: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nfor n in 1..5 {\n  let h = half(n) else problem {\n    print(problem)\n    continue\n  }\n  print(h)\n}",
     },
+    Topic {
+        name: "try-not-allowed",
+        tip: "write `or error` after the function's result, or handle the error here with `else`",
+        why: "`try` passes an error on to whoever called this function, so the function has to say that it can fail. Outside every function `try` stops the program with the error.",
+        wrong: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nfn quarter(n: int) -> int { return try half(try half(n)) }\nprint(quarter(8))",
+        right: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nfn quarter(n: int) -> int or error { return try half(try half(n)) }\nprint(try quarter(8))",
+    },
     // ---- while the program runs
+    Topic {
+        name: "stopped-by-error",
+        tip: "to go on instead, handle the error with `else` where the program says `try`",
+        why: "A `try` outside every function got an error, so there was nobody left to handle it. The line is where the error comes from.",
+        wrong: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nprint(try half(5))",
+        right: "fn half(n: int) -> int or error {\n  if n % 2 == 1 { return error(\"{n} is odd\") }\n  return n / 2\n}\nprint(try half(6))\nprint(half(5) else 0)",
+    },
     Topic {
         name: "divide-by-zero",
         tip: "check the right side first: `if b != 0 { ... }`",

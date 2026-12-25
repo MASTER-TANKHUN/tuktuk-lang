@@ -533,6 +533,15 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Result<Expr, Error> {
         let start = self.span();
+        if self.accept(Token::Key("try")) {
+            if *self.peek() == Token::Symbol("{") {
+                let error = self.unexpected("expected a call after `try`");
+                return Err(error.hint("there is no `catch`: write `call else problem { ... }` for each call that can fail"));
+            }
+            // Only as far as the call: in `try read()[0]` the item is one of what it gives.
+            let call = self.nested(Self::primary)?;
+            return Ok(Expr { kind: ExprKind::Try(Box::new(call)), span: start.start..self.previous_end() });
+        }
         if matches!(self.peek(), Token::EndOfLine | Token::EndOfFile) {
             return Err(self.unexpected("expected a value"));
         }

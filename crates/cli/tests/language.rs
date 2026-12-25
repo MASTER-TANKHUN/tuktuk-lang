@@ -885,6 +885,15 @@ fn errors_are_handled_where_they_happen() {
     }
     bad("let a = len(\"x\") else 0", &["cannot-fail", "`len` can't fail"]);
     bad("let a = 1 + whole(1) else 0", &["cannot-fail", "(read() else 0)"]);
+    bad("let a = try len(\"x\")", &["cannot-fail", "leave out `try`"]);
+    bad("let a = try whole(1) else 0", &["cannot-fail", "use one of the two"]);
+    bad("let a = try 5", &["cannot-fail", "`1 + try read()`"]);
+    bad("fn f() -> int { return try whole(1) }", &["try-not-allowed", "`or error`"]);
+    bad("fn f() -> int { return whole(1) }", &["unhandled-error", "write `whole(...) else problem"]);
+    bad("fn f() -> int or error { return whole(1) }", &["unhandled-error", "`try whole(...)` to pass the error on"]);
+    bad("let a = whole(1)", &["unhandled-error", "`try whole(...)` to stop the program"]);
+    bad("try { whole(1) } catch { }", &["error[syntax]", "there is no `catch`"]);
+    bad("let try = 1", &["error[syntax]"]);
     bad("let a = 5 else { }", &["cannot-fail"]);
     bad("var log = [\"x\"]\nprint(note(var log, 1) else 0)", &["no-value", "`else { }`"]);
     bad("let a = whole(1) else { print(1) }", &["else-must-leave", "no function or loop"]);
@@ -901,4 +910,48 @@ fn errors_are_handled_where_they_happen() {
         bad(code, &["error[syntax]", part]);
     }
     prints(&format!("{FAILING}let error = 4\nprint(error)"), "4");
+}
+
+#[test]
+fn try_passes_an_error_on() {
+    let give = |code: &str, expected: &str| prints(&format!("{FAILING}{code}"), expected);
+    give("fn sum(a: int, b: int) -> int or error { return try whole(a) + try whole(b) * 2 }\nprint(sum(1, 2) else 0)\nprint(sum(1, -2) else 0)\nprint(try sum(3, 4))", "5\n0\n11");
+    give("fn b(n: int) or error { try c(n); print(\"b\") }\nfn c(n: int) or error { if n == 0 { return error(\"zero\") }; if n > 5 { return }; try b(n - 1) }\nb(9) else { }\nb(2) else problem { print(problem) }", "b\nzero");
+    give("print((try item(2)).tags[1])\nprint(try words(1))", "a word that is long\n[\"a word that is long\"]");
+    // Outside every function it stops the program, and shows where the error comes from.
+    let o = tuktuk("run", &format!("{FAILING}print(1)\ntry whole(-4)\nprint(2)"));
+    assert_eq!((o.out.trim_end(), o.code), ("1", 1));
+    assert!(o.err.starts_with("error[stopped-by-error]: -4 is below 0\n") && o.err.contains(".tuk:2\n"), "{}", o.err);
+    // `else` is for the error of its own call only.
+    fails(&format!("{FAILING}whole(try whole(-1)) else {{ print(9) }}"), &["stopped-by-error"]);
+    give("fn f() -> int or error { let n = whole(try whole(-1)) else 5; return n }\nprint(f() else 7)", "7");
+}
+
+/// A debug build checks at the end that everything was freed once.
+#[test]
+fn try_frees_what_was_half_done() {
+    let long = "\"a text that is long {n}\"";
+    for half in [
+        format!("return [{long}, str(try whole(n))]"),
+        format!("return [{long} + str(try whole(n))]"),
+        format!("return [Item(name: {long}, tags: [{long}, str(try whole(n))]).name]"),
+        format!("return both([{long}], {long}, try whole(n))"),
+        format!("return [{long}; try whole(n)]"),
+        format!("return [[{long}]; try whole(n)][0]"),
+        format!("return [[{long}], [{long}]][try whole(n)]"),
+        format!("return [Item(name: {long}, tags: [{long}])][try whole(n - 1)].tags"),
+        format!("if {long} == str(try whole(n)) {{ }}; return []"),
+        format!("let kept = [{long}]; let more = kept; return [more[0], str(try whole(n))]"),
+        format!("var kept = [{long}]; kept = both(kept, {long}, try whole(n)); return kept"),
+        format!("for i in 0..2 {{ let part = [i, try whole(n)]; let all = [{long}]; for w in both(all, w_of(n), 1) {{ try whole(n - i) }} }}; return []"),
+        format!("let it = Item(name: {long}, tags: try words(n)); return it.tags"),
+    ] {
+        let source = format!("{FAILING}fn w_of(n: int) -> text {{ return {long} }}\nfn both(a: [text], b: text, n: int) -> [text] {{ return [a[0], b] }}\nfn f(n: int) -> [text] or error {{ {half} }}\nprint(len(f(-1) else []))\nprint(len(f(1) else [\"x\"; 9]) < 9)");
+        prints(&source, "0\ntrue");
+    }
+    // The caller's list is there again, also when a new one was on its way or it had moved.
+    for change in ["xs = both(xs, xs[0], try whole(n))", "xs = [xs[0], str(try whole(n))]", "let old = xs; xs = [old[0], str(try whole(n))]", "xs = try words(n)", "let old = xs; try whole(n); xs = old", "let it = Item(name: \"x\", tags: xs); try whole(n); xs = it.tags", "xs = [Item(name: \"x\", tags: xs).tags[0], str(try whole(n))]"] {
+        let source = format!("{FAILING}fn both(a: [text], b: text, n: int) -> [text] {{ return [a[0], b] }}\nfn f(var xs: [text], n: int) or error {{ {change} }}\nvar xs = [\"the first one there is\"]\nf(var xs, -1) else {{ }}\nprint(xs)\nf(var xs, 1) else {{ print(\"never\") }}\nprint(len(xs) > 0)");
+        prints(&source, "[\"the first one there is\"]\ntrue");
+    }
 }

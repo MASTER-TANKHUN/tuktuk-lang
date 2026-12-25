@@ -541,3 +541,40 @@ fn quotient_and_remainder_of_the_same_two_numbers() {
         mistakes("divide", &format!("{both}{low}print({name}(low, 0))"), &[&format!("divide-by-zero {}", if name == "first" { 1 } else { 2 })]);
     }
 }
+
+#[test]
+fn an_index_that_is_a_sum_reports_the_first_mistake() {
+    let at = |body: &str, call: &str| format!("fn loud(n: int) -> int {{ print(n); return n }}\nfn go(xs: [int], n: int, m: int, k: int) -> int {{\nvar s = 0\nvar ys = xs\n{body}\nreturn s + ys[0]\n}}\nlet top = 9223372036854775807\nlet xs = [1, 2, 3, 4, 5, 6]\nprint({call})");
+    let grid = "for i in 0..n {\nfor j in 0..m {\ns += xs[i * m + j]\nys[j + i * m] = xs[i * m + j] + s\n}\n}";
+    prints("sum", &at(grid, "go(xs, 2, 3, 0)"), "23");
+    mistakes("sum", &at(grid, "go(xs, 3, 3, 0)"), &["index-out-of-range 7"]);
+    // A product that is too big, one that is only too big with the number added, and two of them,
+    // which together would be 0 again.
+    let product = "for i in k..top_of(k) {\nfor j in 0..m {\ns += xs[i * n + j]\n}\n}";
+    let product = |by: &str| format!("fn top_of(k: int) -> int {{ return k + 1 }}\n{}", at(product, by));
+    prints("sum", &product("go(xs, 2, 2, 1)"), "8");
+    mistakes("sum", &product("go(xs, top, 1, 3)"), &["result-too-big 8"]);
+    mistakes("sum", &product("go(xs, 4611686018427387904, 1, 2)"), &["result-too-big 8"]);
+    mistakes("sum", &product("go(xs, top, 1, 1)"), &["index-out-of-range 8"]);
+    prints("sum", &product("go(xs, top, 2, 0)"), "4");
+    // These would come back around to an index that is in the list.
+    mistakes("sum", &product("go(xs, 4611686018427387904, 1, 4)"), &["result-too-big 8"]);
+    mistakes("sum", &at("for i in 2..3 {\nfor u in 0..2 {\ns += xs[i * n + k]\n}\n}", "go(xs, top, 0, 2 - top)"), &["result-too-big 7"]);
+    mistakes("sum", &at("for i in 2..3 {\nfor j in 2..3 {\nfor u in 0..2 {\ns += xs[i * n + j * m]\n}\n}\n}", "go(xs, 4611686018427387904, 4611686018427387904, 0)"), &["result-too-big 8"]);
+    mistakes("sum", &at("s += xs[(n - 1) + k]", "go(xs, 1 - top, 0, 3 - top)"), &["result-too-big 5"]);
+    mistakes("sum", &at("for i in n..n + 1 {\ns += xs[i + k]\n}", "go(xs, -top, 0, 3 - top)"), &["result-too-big 6"]);
+    // One part, or the whole sum, may be below 0.
+    prints("sum", &at("for i in 0..2 { for j in 3..5 { s += xs[i * k + j] } }", "go(xs, 0, 0, -3)"), "13");
+    for (n, back, kind) in [("0", "1", "index-out-of-range 5"), ("-top", "3", "result-too-big 5"), ("-top", "top", "result-too-big 5"), ("0", "top", "index-out-of-range 5"), ("-2", "top", "result-too-big 5")] {
+        let back = back.replace("top", "9223372036854775807");
+        mistakes("sum", &at(&format!("s += xs[n - {back}]"), &format!("go(xs, {n}, 0, 0)")), &[kind]);
+    }
+    mistakes("sum", &at("for i in 0..1 {\nys[n + 1] = loud(i)\n}", "go(xs, -5, 0, 0)"), &["index-out-of-range 6"]);
+    // Only a sum that is too big stops the program before it calculates the value.
+    let write = "for i in 1..2 {\nfor j in 1..2 {\nys[i * n + j] = loud(7)\n}\n}";
+    prints("sum", &at(write, "go(xs, 2, 0, 0)"), "7\n1");
+    for (n, said, kind) in [("9", "7\n", "index-out-of-range"), ("top", "", "result-too-big")] {
+        let o = run("sum", &at(write, &format!("go(xs, {n}, 0, 0)")));
+        assert_eq!((o.out.as_str(), o.err.contains(kind)), (said, true), "{}", o.err);
+    }
+}

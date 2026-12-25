@@ -378,6 +378,8 @@ enum Fact {
     Quotient(Term, Term),
     /// The same, but divided by 1 if `r` is -1, so that it can't fail.
     Halfway(Term, Term),
+    /// `l * r` for a loop where both stay the same, or the lowest int when it is too big.
+    Ready(Term, Term),
     /// An int from 0 on.
     Natural(Term),
     /// The first is from 0 on and below the second.
@@ -427,9 +429,11 @@ fn each_expr<'e>(body: &'e [TStmt], see: &mut dyn FnMut(&'e TExpr)) {
 
 /// What a loop does.
 #[derive(Default)]
-struct Survey {
+struct Survey<'e> {
     /// The rows it reads.
     rows: Vec<Row>,
+    /// Each `l * r` in an index such as `l * r + i`.
+    products: Vec<&'e TExpr>,
     read: HashSet<usize>,
     /// Every variable that gets another value, or whose inner lists may get another place.
     changed: HashSet<usize>,
@@ -439,8 +443,15 @@ struct Survey {
     inner: HashSet<usize>,
 }
 
-impl Survey {
-    fn look(&mut self, stmt: &TStmt, structs: &[TStruct]) {
+impl<'e> Survey<'e> {
+    fn look_at_index(&mut self, index: &'e TExpr) {
+        if let TKind::Binary(Op::Add, a, b) = &index.kind {
+            let is_product = |side: &&TExpr| matches!(&side.kind, TKind::Binary(Op::Mul, l, r) if is_leaf(l) && is_leaf(r));
+            self.products.extend([&**a, &**b].into_iter().filter(is_product));
+        }
+    }
+
+    fn look(&mut self, stmt: &'e TStmt, structs: &[TStruct]) {
         let (mut places, mut shorter): (Vec<&TExpr>, Vec<&TExpr>) = (Vec::new(), Vec::new());
         match stmt {
             TStmt::Let(local, _) | TStmt::ForRange { local, .. } | TStmt::ForEach { local, .. } => {
@@ -451,6 +462,9 @@ impl Survey {
             TStmt::SetItem { list, value, .. } if owns(&value.ty, structs) => places.push(list),
             _ => {}
         }
+        if let TStmt::SetItem { index, .. } = stmt {
+            self.look_at_index(index);
+        }
         let (parts, bodies) = stmt.parts();
         for part in parts {
             part.visit(&mut |expr| match &expr.kind {
@@ -459,7 +473,11 @@ impl Survey {
                 TKind::Move(place) => places.push(place),
                 TKind::Builtin(Builtin::Push | Builtin::Swap, args) => places.push(&args[0]),
                 TKind::Local(local) => _ = self.read.insert(*local),
-                _ => self.rows.extend(Row::of(expr).filter(|row| !self.rows.contains(row))),
+                TKind::Index(_, index) => {
+                    self.look_at_index(index);
+                    self.rows.extend(Row::of(expr).filter(|row| !self.rows.contains(row)));
+                }
+                _ => {}
             });
         }
         for (places, gets_shorter) in [(places, false), (shorter, true)] {
@@ -651,7 +669,6 @@ impl Generator<'_> {
     // site. Everything else (especially calls, indexing and multi-line arithmetic)
     // stays on the normal, lazy path with its original source locations.
     fn select(&mut self, cond: &TExpr, a: &TExpr, b: &TExpr) -> Option<Value> {
-        let leaf = |e: &TExpr| matches!(e.kind, TKind::Local(_) | TKind::Int(_));
         let is = |e: &TExpr, local: usize| matches!(e.kind, TKind::Local(x) if x == local);
         if a.ty != Type::Int {
             return None;
@@ -678,7 +695,7 @@ impl Generator<'_> {
             let new = self.b.ins().iadd_imm_s(old, delta);
             return Some(self.b.ins().select(flag, new, old));
         }
-        if leaf(a) && leaf(b) {
+        if is_leaf(a) && is_leaf(b) {
             let flag = self.expr(cond);
             let (left, right) = (self.expr(a), self.expr(b));
             return Some(self.b.ins().select(flag, left, right));
@@ -766,7 +783,7 @@ impl Generator<'_> {
         }
         let mut survey = Survey::default();
         survey.look(stmt, self.shapes);
-        let Survey { rows, read, changed, shorter, inner } = survey;
+        let Survey { rows, products, read, changed, shorter, inner } = survey;
         // Sorted, so that the same program always gives the same code.
         let words = |locals: std::collections::hash_set::Difference<usize, _>| -> Vec<Variable> {
             let mut locals: Vec<usize> = locals.copied().collect();
@@ -776,6 +793,21 @@ impl Generator<'_> {
         let fixed = words(read.difference(&changed));
         self.shorter = words(shorter.difference(&inner));
         self.fixed = fixed.into_iter().map(|var| (var, self.b.use_var(var))).collect();
+        for product in products {
+            let TKind::Binary(_, l, r) = &product.kind else { continue };
+            if [l, r].into_iter().any(|side| matches!(side.kind, TKind::Local(local) if changed.contains(&local))) {
+                continue;
+            }
+            let [l, r] = [l, r].map(|side| self.expr(side));
+            let (lt, rt) = (self.term(l), self.term(r));
+            let known = [Fact::Fits(Op::Mul, lt, rt), Fact::Ready(lt, rt)].into_iter().any(|fact| self.known(fact).is_some());
+            if !known {
+                let (result, overflow) = self.checked(Op::Mul, l, r);
+                let lowest = self.int(i64::MIN);
+                let ready = self.b.ins().select(overflow, lowest, result);
+                self.learn(Fact::Ready(lt, rt), ready);
+            }
+        }
         for row in rows {
             let fixed = !changed.contains(&row.list) && row.index.is_none_or(|index| !changed.contains(&index));
             if !fixed || self.rows.iter().any(|(known, _)| *known == row) {
@@ -860,7 +892,17 @@ impl Generator<'_> {
             TStmt::SetItem { list, index, field, op, value, line } => {
                 let item = self.item_type(list);
                 let list = self.expr(list);
-                let index = self.expr(index);
+                let index = match self.loose_sum(index) {
+                    Some((at, sum)) if self.known(sum).is_none() => {
+                        // Before the value, where a sum that is too big would be found. One that is
+                        // simply below 0 is only a mistake after it.
+                        let wrong = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, at, 0);
+                        self.check_loose(wrong, index, at, sum, None);
+                        at
+                    }
+                    Some((at, _)) => at,
+                    None => self.expr(index),
+                };
                 let ty = &value.ty;
                 let values = self.values(value);
                 // The value comes first, so its errors do too.
@@ -1211,6 +1253,7 @@ impl Generator<'_> {
             let i = self.b.use_var(var);
             let (term, to) = (self.term(i), self.term(to));
             self.learn(Fact::Natural(term), i);
+            self.learn(Fact::Natural(to), i);
             self.learn(Fact::Below(term, to), i);
         }
     }
@@ -1249,25 +1292,26 @@ impl Generator<'_> {
 
     /// Stops the program when `condition` is true. `details` go into the message.
     fn fail_if(&mut self, condition: Value, failure: Failure, line: u32, details: Option<(Value, Value)>) {
-        // One line often has many checks, so those of a kind share the code that reports it.
-        let known = self.failures.iter().rev().find(|known| known.0 == failure && known.1 == line);
-        let bad = match known {
-            Some(known) => known.2,
-            None => {
-                let bad = self.b.create_block();
-                self.b.set_cold_block(bad);
-                if details.is_some() {
-                    self.b.append_block_param(bad, types::I64);
-                    self.b.append_block_param(bad, types::I64);
-                }
-                self.failures.push((failure, line, bad));
-                bad
-            }
-        };
+        let bad = self.failure(failure, line, details.is_some());
         let good = self.b.create_block();
         let details: Vec<BlockArg> = details.into_iter().flat_map(|(a, b)| [a, b]).map(BlockArg::Value).collect();
         self.b.ins().brif(condition, bad, &details, good, &[]);
         self.enter(good);
+    }
+
+    /// Where to go to report a mistake. One line often has many checks, so those of a kind share it.
+    fn failure(&mut self, failure: Failure, line: u32, details: bool) -> Block {
+        if let Some(known) = self.failures.iter().rev().find(|known| known.0 == failure && known.1 == line) {
+            return known.2;
+        }
+        let bad = self.b.create_block();
+        self.b.set_cold_block(bad);
+        if details {
+            self.b.append_block_param(bad, types::I64);
+            self.b.append_block_param(bad, types::I64);
+        }
+        self.failures.push((failure, line, bad));
+        bad
     }
 
     fn report_failures(&mut self) {
@@ -1516,6 +1560,104 @@ impl Generator<'_> {
         self.unchecked_address(list, index, ty)
     }
 
+    /// The address of `list[index]`, and the list.
+    fn place(&mut self, list: &TExpr, index: &TExpr, ty: &Type, line: u32) -> (Value, Value) {
+        let list = self.expr(list);
+        let (at, sum) = match self.loose_sum(index).or_else(|| self.loose_difference(index)) {
+            Some((at, sum)) if self.known(sum).is_none() => (at, sum),
+            fine => {
+                let at = fine.map_or_else(|| self.expr(index), |(at, _)| at);
+                return (self.item_address(list, at, ty, line), list);
+            }
+        };
+        let len = self.length(list);
+        let outside = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, at, len);
+        self.check_loose(outside, index, at, sum, Some((list, line)));
+        self.learn(Fact::Below(self.term(at), self.term(len)), at);
+        (self.unchecked_address(list, at, ty), list)
+    }
+
+    /// An index that is a sum, before anyone has checked that it fits. One side is from 0 on, so if
+    /// it doesn't fit, it is a negative int here, or a huge one when read as unsigned: outside every
+    /// list. So one comparison finds both mistakes. Whoever asks for this has to `check_loose`,
+    /// unless the fact that comes with it is known.
+    fn loose_sum(&mut self, index: &TExpr) -> Option<(Value, Fact)> {
+        let TKind::Binary(Op::Add, a, b) = &index.kind else { return None };
+        let natural_leaf = [a, b].map(|side| self.leaf_term(side).map(|term| self.is_natural(term)));
+        if !is_simple(a) || !is_simple(b) || natural_leaf == [Some(false); 2] {
+            return None;
+        }
+        // Nothing says that a ready product is from 0 on, so the other side has to be.
+        let [l, r] = [a, b].map(|side| self.ready_product(side).unwrap_or_else(|| self.expr(side)));
+        let [lt, rt] = [l, r].map(|side| self.term(side));
+        let sum = Fact::Fits(Op::Add, lt, rt);
+        match self.known(sum) {
+            Some(at) => Some((at, sum)),
+            None => (self.is_natural(lt) || self.is_natural(rt)).then(|| (self.b.ins().iadd(l, r), sum)),
+        }
+    }
+
+    /// `list[i - 1]` is the same with a number that is far from the ends of int: a difference that
+    /// doesn't fit is huge here.
+    fn loose_difference(&mut self, index: &TExpr) -> Option<(Value, Fact)> {
+        let TKind::Binary(Op::Sub, a, b) = &index.kind else { return None };
+        let TKind::Int(n @ 0..=0xffff_ffff) = b.kind else { return None };
+        if !is_simple(a) {
+            return None;
+        }
+        let l = self.expr(a);
+        let difference = Fact::Fits(Op::Sub, self.term(l), Term::Int(n));
+        let at = self.known(difference).unwrap_or_else(|| self.b.ins().iadd_imm_s(l, -n));
+        Some((at, difference))
+    }
+
+    /// `l * r`, calculated before a loop. The lowest int if it is too big.
+    fn ready_product(&mut self, expr: &TExpr) -> Option<Value> {
+        let TKind::Binary(Op::Mul, l, r) = &expr.kind else { return None };
+        let [l, r] = [l, r].map(|side| self.leaf_term(side));
+        self.known(Fact::Ready(l?, r?))
+    }
+
+    /// What a number or variable is, without writing any code.
+    fn leaf_term(&mut self, expr: &TExpr) -> Option<Term> {
+        match expr.kind {
+            TKind::Int(n) => Some(Term::Int(n)),
+            TKind::Local(local) => {
+                let value = self.b.use_var(self.var(local));
+                Some(self.term(value))
+            }
+            _ => None,
+        }
+    }
+
+    /// When `wrong`, calculates the index again with every check, and reports the first mistake. With
+    /// an `item`, `wrong` means that it is outside of that list.
+    fn check_loose(&mut self, wrong: Value, index: &TExpr, at: Value, sum: Fact, item: Option<(Value, u32)>) {
+        let [bad, good] = [(); 2].map(|()| self.b.create_block());
+        self.b.ins().brif(wrong, bad, &[], good, &[]);
+        self.b.set_cold_block(bad);
+        self.enter(bad);
+        let known = self.known_facts();
+        let real = self.expr(index);
+        if let Some((list, line)) = item {
+            let bad = self.failure(Failure::Index, line, true);
+            self.b.ins().jump(bad, &[BlockArg::Value(real), BlockArg::Value(list)]);
+        } else {
+            self.b.ins().jump(good, &[]);
+        }
+        self.forget(known);
+        self.enter(good);
+        if cfg!(debug_assertions) {
+            let real = self.expr(index);
+            self.doubt(|g| g.b.ins().icmp(IntCC::NotEqual, real, at));
+            self.forget(known);
+        }
+        self.learn(sum, at);
+        if item.is_some() {
+            self.learn(Fact::Natural(self.term(at)), at);
+        }
+    }
+
     fn load_item(&mut self, address: Value, ty: &Type) -> Value {
         self.load_at(address, 0, ty)
     }
@@ -1565,9 +1707,7 @@ impl Generator<'_> {
             TKind::Move(inner) => self.hand_over(inner),
             TKind::Copy(inner) => self.copy_of(inner),
             TKind::Index(list, index) => {
-                let from = self.expr(list);
-                let index = self.expr(index);
-                let address = self.item_address(from, index, &expr.ty, expr.line);
+                let (address, from) = self.place(list, index, &expr.ty, expr.line);
                 let values = self.load_fields(address, &fields);
                 self.free_temporary(list, &[from]);
                 values
@@ -1671,9 +1811,7 @@ impl Generator<'_> {
             TKind::Field(base, field) if let TKind::Index(list, index) = &base.kind => (list, index, &**base, 8 * *field as i64),
             _ => return None,
         };
-        let list = self.expr(list);
-        let index = self.expr(index);
-        let address = self.item_address(list, index, &item.ty, item.line);
+        let (address, _) = self.place(list, index, &item.ty, item.line);
         Some(self.b.ins().iadd_imm_s(address, offset))
     }
 
@@ -1704,9 +1842,7 @@ impl Generator<'_> {
         // A list that nobody keeps has to stay until its item is copied.
         let (words, temporary) = match &place.kind {
             TKind::Index(list, index) if !is_place(list) => {
-                let from = self.expr(list);
-                let index = self.expr(index);
-                let address = self.item_address(from, index, &place.ty, place.line);
+                let (address, from) = self.place(list, index, &place.ty, place.line);
                 let tys = self.word_types(&place.ty);
                 (self.load_fields(address, &tys), Some((list, from)))
             }
@@ -1813,18 +1949,14 @@ impl Generator<'_> {
                 row
             }
             TKind::Index(list, index) => {
-                let from = self.expr(list);
-                let index = self.expr(index);
-                let address = self.item_address(from, index, &expr.ty, expr.line);
+                let (address, from) = self.place(list, index, &expr.ty, expr.line);
                 let value = self.load_item(address, &expr.ty);
                 self.free_temporary(list, &[from]);
                 value
             }
             // Only the field it needs, straight from the list.
             TKind::Field(base, field) if let TKind::Index(list, index) = &base.kind => {
-                let from = self.expr(list);
-                let index = self.expr(index);
-                let address = self.item_address(from, index, &base.ty, base.line);
+                let (address, from) = self.place(list, index, &base.ty, base.line);
                 let value = self.load_at(address, 8 * *field as i32, &expr.ty);
                 self.free_temporary(list, &[from]);
                 value
@@ -2231,6 +2363,15 @@ impl Generator<'_> {
             }
         }
     }
+}
+
+fn is_leaf(expr: &TExpr) -> bool {
+    matches!(expr.kind, TKind::Local(_) | TKind::Int(_))
+}
+
+/// Whether a calculation can be written twice: it changes nothing and reads no list.
+fn is_simple(expr: &TExpr) -> bool {
+    is_leaf(expr) || matches!(&expr.kind, TKind::Binary(Op::Add | Op::Sub | Op::Mul, l, r) if is_simple(l) && is_simple(r))
 }
 
 /// The same calculation, written the same way. Only kinds that give the same value each time and

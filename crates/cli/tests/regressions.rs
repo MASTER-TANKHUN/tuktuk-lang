@@ -587,3 +587,50 @@ fn a_list_made_from_the_one_it_replaces() {
     prints("again", "var v = [1, 2, 3]\nfor i in 0..3 {\nv = [i, len([v, [i, i, i]])]\nlet other = [7, 7, 7]\nprint(\"{v} {other}\")\n}", "[0, 2] [7, 7, 7]\n[1, 2] [7, 7, 7]\n[2, 2] [7, 7, 7]");
     prints("again", "var v = [true, false]\nv = [v[1]; len([v])]\nprint(v)", "[false]");
 }
+
+#[test]
+fn a_list_with_a_new_name_is_not_copied() {
+    let node = "struct Node { n: int, next: [Node] }\nvar list: [Node] = []\n";
+    let box_ = "struct Box { n: int, next: [Box] }\nvar box = Box(n: 0, next: [])\n";
+    let start = std::time::Instant::now();
+    prints("renamed", &format!("{node}for i in 0..16_000 {{\nlet old = list\nlist = [Node(n: i, next: old)]\n}}\nprint(list[0].n)"), "15999");
+    prints("renamed", &format!("{node}for i in 0..16_000 {{\nlet old = if i % 2 == 0 {{ list }} else {{ list }}\nlist = [Node(n: i, next: old)]\n}}\nprint(list[0].n)"), "15999");
+    prints("renamed", &format!("{box_}for i in 0..16_000 {{\nlet old = box.next\nbox = Box(n: i, next: [Box(n: i, next: old)])\n}}\nprint(box.next[0].n)"), "15999");
+    // Looking through two names copies nothing either, whether the list is needed later or not.
+    prints("renamed", "let xs = [[1, 2]; 50_000]\nvar sum = 0\nfor i in 0..5_000 {\nlet a = xs\nlet b = a\nsum += len(b[i])\n}\nprint(sum)", "10000");
+    prints("renamed", "let xs = [[1, 2]; 50_000]\nvar sum = 0\nfor i in 0..5_000 {\nlet own = [[i]]\nlet view = if i == 0 { own } else { xs }\nsum += len(view[0])\n}\nprint(sum)", "9999");
+    let seconds = start.elapsed().as_secs_f64();
+    assert!(seconds < 5.0, "{seconds:.1} s");
+}
+
+#[test]
+fn a_list_with_a_new_name_keeps_its_value() {
+    prints("new-name", r#"
+fn back(xs: [int]) -> [int] { let a = xs; return a }
+fn both(c: bool) -> [[int]] { let a = [1, 2]; let b = [3, 4]; let d = if c { a } else { b }; return [d, a] }
+fn early(c: bool) -> [int] { let xs = [1, 2, 3]; let a = xs; if c { return a }; return [len(a)] }
+fn change(var xs: [int]) -> [int] { let old = xs; xs = [0, 0]; return old }
+fn risky(c: bool) -> [int] or error { let xs = [7, 7]; let a = xs; if c { return error("no") }; return a }
+var xs = [5, 6]
+print("{back(xs)} {both(true)} {both(false)} {early(true)} {early(false)} {risky(false) else []} {risky(true) else []}")
+print(change(var xs))
+print(xs)
+var names = ["the first long name", "the second long name"]
+var seen: [[text]] = []
+for i in 0..2 {
+  let was = names
+  names = [was[1], "long name number {i}"]
+  push(seen, was)
+}
+print("{seen} {names}")
+for row in [[1], [2]] {
+  let same = row
+  print([same, same])
+}
+"#, r#"[5, 6] [[1, 2], [1, 2]] [[3, 4], [1, 2]] [1, 2, 3] [3] [7, 7] []
+[5, 6]
+[0, 0]
+[["the first long name", "the second long name"], ["the second long name", "long name number 0"]] ["long name number 0", "long name number 1"]
+[[1], [1]]
+[[2], [2]]"#);
+}

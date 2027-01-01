@@ -310,6 +310,11 @@ impl Pass<'_> {
         match stmt {
             TStmt::Let(local, value) => {
                 self.live.remove(local);
+                // A borrowed list needs a copy to be stored or returned. When nothing needs the old
+                // name any more, the new one can have the list itself.
+                if self.deciding && self.sources.contains_key(local) && self.hands_over(value) {
+                    self.spoiled.insert(*local);
+                }
                 if self.sources.contains_key(local) { self.look(value) } else { self.take(value) }
             }
             TStmt::Set(local, value) => {
@@ -395,6 +400,25 @@ impl Pass<'_> {
 
     // ---- values, last part first
 
+    /// The variable that can give this value away, because it is its own or a field of it, and
+    /// nothing needs it afterwards.
+    fn giver(&self, expr: &TExpr) -> Option<usize> {
+        let whole = match &expr.kind {
+            TKind::Local(local) => *local,
+            TKind::Field(base, _) if let TKind::Local(local) = base.kind => local,
+            _ => return None,
+        };
+        let owned = !self.lent.contains(&whole) && !self.sources.contains_key(&whole);
+        (owned && !self.is_needed(whole)).then_some(whole)
+    }
+
+    fn hands_over(&self, expr: &TExpr) -> bool {
+        match &expr.kind {
+            TKind::If(_, then, otherwise) => self.hands_over(then) && self.hands_over(otherwise),
+            _ => self.giver(expr).is_some(),
+        }
+    }
+
     /// This value goes into a place of its own.
     fn take(&mut self, expr: &mut TExpr) {
         if !self.owns(&expr.ty) {
@@ -411,13 +435,7 @@ impl Pass<'_> {
         if !is_place(expr) {
             return self.look(expr);
         }
-        let whole = match &expr.kind {
-            TKind::Local(local) => Some(*local),
-            TKind::Field(base, _) if let TKind::Local(local) = base.kind => Some(local),
-            _ => None,
-        };
-        let owned = |local: usize| !self.lent.contains(&local) && !self.sources.contains_key(&local);
-        let moves = whole.filter(|&local| owned(local) && !self.is_needed(local));
+        let moves = self.giver(expr);
         self.moved.extend(moves);
         self.look(expr);
         self.wrap(expr, if moves.is_some() { TKind::Move } else { TKind::Copy });
